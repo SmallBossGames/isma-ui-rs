@@ -1,0 +1,9 @@
+[package]
+name = "isma-domain"
+description = "ISMA domain model and services: project files, language model, simulation results, external-tool data. Pure core, no UI dependencies."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

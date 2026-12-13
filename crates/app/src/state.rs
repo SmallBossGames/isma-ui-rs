@@ -1,0 +1,244 @@
+//! Shared application state: open projects, simulation parameters, the
+//! error list and task tracking. One owner for the shell's views; commands
+//! mutate it through [`AppState`].
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use gpui_kit::{App, AppContext, Entity};
+use isma_domain::{
+    blueprint::BlueprintModel,
+    external::{lsp::LspClient, lsp_manager::LspProcessManager},
+    models::ErrorInfo,
+    simulation_parameters::SimulationParameters,
+};
+
+use crate::{blueprint_canvas::BlueprintCanvasView, editor::TextView};
+
+/// One open project: a tab in the editor pane.
+pub struct Project {
+    pub id: usize,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub body: ProjectBody,
+    /// Live editor buffer; the saved text in [`ProjectBody`] mirrors it on
+    /// save so persistence keeps working without the entity.
+    pub editor: Option<Entity<TextView>>,
+    /// Live statechart canvas; the saved model in [`ProjectBody`] mirrors it
+    /// on save.
+    pub canvas: Option<Entity<BlueprintCanvasView>>,
+}
+
+pub enum ProjectBody {
+    Text(String),
+    Blueprint(BlueprintModel),
+}
+
+impl Project {
+    pub fn new_text(id: usize, name: String, path: Option<PathBuf>, text: String) -> Self {
+        Self {
+            id,
+            name,
+            path,
+            body: ProjectBody::Text(text),
+            editor: None,
+            canvas: None,
+        }
+    }
+
+    pub fn new_blueprint(
+        id: usize,
+        name: String,
+        path: Option<PathBuf>,
+        model: BlueprintModel,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            path,
+            body: ProjectBody::Blueprint(model),
+            editor: None,
+            canvas: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_text(&self) -> bool {
+        matches!(self.body, ProjectBody::Text(_))
+    }
+
+    #[allow(dead_code)]
+    pub fn text(&self) -> Option<&str> {
+        match &self.body {
+            ProjectBody::Text(text) => Some(text),
+            ProjectBody::Blueprint(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_text(&mut self, text: &str) {
+        if let ProjectBody::Text(slot) = &mut self.body {
+            *slot = text.to_string();
+        }
+    }
+}
+
+/// One tracked simulation task: the reference's tasks popover entries.
+#[allow(dead_code)]
+pub struct Task {
+    pub id: usize,
+    pub name: String,
+    pub progress: f32,
+    /// Runner simulation id, set once the run starts; `None` while compiling.
+    pub simulation_id: Option<u64>,
+    pub status: TaskStatus,
+}
+
+#[allow(dead_code)]
+pub enum TaskStatus {
+    InProgress,
+    Completed {
+        file: PathBuf,
+        column_names: Vec<String>,
+        details: String,
+    },
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct AppState {
+    pub projects: Vec<Project>,
+    pub active: Option<usize>,
+    pub parameters: SimulationParameters,
+    /// Integration method names from the runner's `--list-methods`.
+    pub methods: Vec<String>,
+    pub errors: Vec<ErrorInfo>,
+    pub tasks: Vec<Task>,
+    pub is_running: bool,
+    pub status_text: String,
+    /// Set when parameters change outside the settings panel (settings
+    /// load); the shell rebuilds the panel on the next frame, since setting
+    /// an input value needs a window.
+    pub settings_dirty: bool,
+    /// Lazily started LSP session for server-driven editor highlighting.
+    lsp: Option<Arc<LspClient>>,
+    lsp_manager: Option<LspProcessManager>,
+    next_id: usize,
+}
+
+impl AppState {
+    pub fn new(methods: Vec<String>) -> Self {
+        Self {
+            methods,
+            parameters: SimulationParameters::default(),
+            ..Default::default()
+        }
+    }
+
+    fn next_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn push_text(&mut self, name: String, path: Option<PathBuf>, text: String, cx: &mut App) {
+        let id = self.next_id();
+        let editor = cx.new(|cx| TextView::new(&text, cx));
+        let mut project = Project::new_text(id, name, path, text);
+        if let (Some(client), Some(path)) = (self.lsp_client(), project.path.clone()) {
+            editor.update(cx, |editor, cx| {
+                editor.attach_lsp(client, path.to_string_lossy().into_owned(), cx);
+            });
+        }
+        project.editor = Some(editor);
+        self.projects.push(project);
+        self.active = Some(self.projects.len() - 1);
+    }
+
+    /// The shared LSP session, started on first use; `None` when the
+    /// configured script is missing or fails to start (highlighting then
+    /// stays local, like the reference's best-effort path).
+    fn lsp_client(&mut self) -> Option<Arc<LspClient>> {
+        if self.lsp.is_none()
+            && let Ok(manager) = LspProcessManager::from_env()
+            && let Ok(transport) = manager.start()
+        {
+            self.lsp_manager = Some(manager);
+            self.lsp = Some(Arc::new(LspClient::new(transport)));
+        }
+        self.lsp.clone()
+    }
+
+    /// Stops the LSP session; called when the window closes.
+    pub fn stop_lsp(&mut self) {
+        if let Some(manager) = self.lsp_manager.take() {
+            manager.stop();
+        }
+        self.lsp = None;
+    }
+
+    /// Blueprint tabs open the statechart canvas.
+    pub fn push_blueprint(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        model: BlueprintModel,
+        cx: &mut App,
+    ) {
+        let id = self.next_id();
+        let mut project = Project::new_blueprint(id, name, path, model.clone());
+        project.canvas = Some(cx.new(|cx| BlueprintCanvasView::new(model, cx)));
+        self.projects.push(project);
+        self.active = Some(self.projects.len() - 1);
+    }
+
+    /// Pulls live editor and canvas state into the saved slots before
+    /// writing.
+    pub fn sync_editors(&mut self, cx: &App) {
+        for project in &mut self.projects {
+            let text = project.editor.as_ref().map(|editor| editor.read(cx).text());
+            if let (Some(text), ProjectBody::Text(slot)) = (text, &mut project.body) {
+                *slot = text;
+            }
+            if let Some(canvas) = &project.canvas {
+                let model = canvas.read(cx).model().clone();
+                if let ProjectBody::Blueprint(slot) = &mut project.body {
+                    *slot = model;
+                }
+            }
+        }
+    }
+
+    pub fn active(&self) -> Option<&Project> {
+        self.active.and_then(|index| self.projects.get(index))
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Project> {
+        self.active.and_then(|index| self.projects.get_mut(index))
+    }
+
+    pub fn select(&mut self, index: usize) {
+        if index < self.projects.len() {
+            self.active = Some(index);
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if index >= self.projects.len() {
+            return;
+        }
+        self.projects.remove(index);
+        self.active = match self.projects.is_empty() {
+            true => None,
+            false => Some(index.min(self.projects.len() - 1)),
+        };
+    }
+
+    #[allow(dead_code)]
+    pub fn index_of_path(&self, path: &Path) -> Option<usize> {
+        self.projects
+            .iter()
+            .position(|project| project.path.as_deref() == Some(path))
+    }
+}
