@@ -1,0 +1,13 @@
+# Base configuration for ISMA UI (committed). Machine-specific overrides
+# belong in `isma.local.toml` (gitignored), mirroring the Avalonia
+# reference's `appsettings.json` + `appsettings.Local.json` pair.
+#
+# Each key also has an environment variable that wins over the file:
+# `ISMA_` plus the key uppercased (compiler -> ISMA_COMPILER, ...).
+#
+# `cargo run -- --check-config` prints what resolves and exits non-zero when
+# anything is missing.
+compiler = ""
+runner = ""
+grin = ""
+lsp = ""

@@ -125,14 +125,17 @@ pub struct AppState {
     /// Lazily started LSP session for server-driven editor highlighting.
     lsp: Option<Arc<LspClient>>,
     lsp_manager: Option<LspProcessManager>,
+    /// Machine-local tool paths; the LSP session resolves through these.
+    local_config: crate::config::LocalConfig,
     next_id: usize,
 }
 
 impl AppState {
-    pub fn new(methods: Vec<String>) -> Self {
+    pub fn new(methods: Vec<String>, local_config: crate::config::LocalConfig) -> Self {
         Self {
             methods,
             parameters: SimulationParameters::default(),
+            local_config,
             ..Default::default()
         }
     }
@@ -161,11 +164,13 @@ impl AppState {
     /// stays local, like the reference's best-effort path).
     fn lsp_client(&mut self) -> Option<Arc<LspClient>> {
         if self.lsp.is_none()
-            && let Ok(manager) = LspProcessManager::from_env()
-            && let Ok(transport) = manager.start()
+            && let Ok(launcher) = self.local_config.lsp()
         {
-            self.lsp_manager = Some(manager);
-            self.lsp = Some(Arc::new(LspClient::new(transport)));
+            let manager = LspProcessManager::new(launcher);
+            if let Ok(transport) = manager.start() {
+                self.lsp_manager = Some(manager);
+                self.lsp = Some(Arc::new(LspClient::new(transport)));
+            }
         }
         self.lsp.clone()
     }

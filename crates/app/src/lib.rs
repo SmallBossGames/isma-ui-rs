@@ -3,6 +3,7 @@
 
 mod actions;
 mod blueprint_canvas;
+mod config;
 mod editor;
 mod prefs;
 mod settings_panel;
@@ -16,10 +17,7 @@ use gpui_kit::{
     App, AppContext, Bounds, Pixels, Result, SharedString, Size, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
 };
-use isma_domain::{
-    external::{facade::SimulationServerFacade, launcher::CliLauncher},
-    preferences::Preferences,
-};
+use isma_domain::{external::facade::SimulationServerFacade, preferences::Preferences};
 use shell::ShellView;
 
 /// Scaffold geometry; tuned once window preferences are ported.
@@ -29,10 +27,15 @@ const WINDOW_MIN_SIZE: Size<Pixels> = size(px(960.0), px(600.0));
 /// Starts the ISMA UI application: initializes gpui-kit, registers commands,
 /// opens the main window and runs the event loop until it closes.
 pub fn run() {
+    let cli = config::CliArgs::parse();
+    let local = config::LocalConfig::load(cli.config.as_deref());
+    if cli.check_config {
+        std::process::exit(config::print_report(&local));
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_assets(ExtraIcons)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             // Dialogs and other compound components need the component root
             // state installed on every window.
@@ -40,7 +43,7 @@ pub fn run() {
             // Bindings first: `set_menus` bakes shortcuts into the menu items.
             actions::bind(cx);
             actions::set_menus(cx);
-            let methods = load_methods();
+            let methods = load_methods(&local);
             let preferences = Preferences::load(&crate::prefs::preferences_path());
             let session: Vec<std::path::PathBuf> = preferences
                 .default_files_preferences_model
@@ -56,7 +59,8 @@ pub fn run() {
                 .collect();
             let opening = gpui_kit::open_window(window_options(cx, &preferences), cx, {
                 move |window, cx| {
-                    let shell = cx.new(move |cx| ShellView::new(methods.clone(), window, cx));
+                    let shell = cx
+                        .new(move |cx| ShellView::new(methods.clone(), local.clone(), window, cx));
                     shell.update(cx, |shell, cx| {
                         shell.restore_session(&session, cx);
                         if !cli_paths.is_empty() {
@@ -144,11 +148,11 @@ fn window_options(cx: &App, preferences: &Preferences) -> WindowOptions {
 
 /// The integration methods bundled with the runner; empty when the tools are
 /// not configured, in which case commands surface the missing configuration.
-fn load_methods() -> Vec<String> {
-    let Ok(compiler) = CliLauncher::compiler() else {
+fn load_methods(local: &config::LocalConfig) -> Vec<String> {
+    let Ok(compiler) = local.compiler() else {
         return Vec::new();
     };
-    let Ok(runner) = CliLauncher::runner() else {
+    let Ok(runner) = local.runner() else {
         return Vec::new();
     };
     SimulationServerFacade::new(compiler, runner)

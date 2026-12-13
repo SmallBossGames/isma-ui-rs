@@ -30,11 +30,12 @@ pub fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
-/// The environment variables the reference apps resolve tool paths from.
-pub const COMPILER_ENV: &str = "ISMA_COMPILER_CLI";
-pub const RUNNER_ENV: &str = "ISMA_RUNNER_CLI";
-pub const GRIN_ENV: &str = "ISMA_GRIN_SCRIPT";
-pub const LSP_ENV: &str = "ISMA_LSP_SCRIPT";
+/// Environment variable for each config key: `ISMA_` plus the key uppercased
+/// (`compiler` -> `ISMA_COMPILER`). The variable always wins over the file.
+pub const COMPILER_ENV: &str = "ISMA_COMPILER";
+pub const RUNNER_ENV: &str = "ISMA_RUNNER";
+pub const GRIN_ENV: &str = "ISMA_GRIN";
+pub const LSP_ENV: &str = "ISMA_LSP";
 
 /// A configured external CLI tool: a resolved path plus its identity.
 #[derive(Debug, Clone)]
@@ -54,50 +55,31 @@ impl fmt::Display for ToolConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Cannot resolve {} path. Set the {} environment variable.",
-            self.tool_name, self.env_var
+            "Cannot resolve {} path. Set {} or the {} config key.",
+            self.tool_name, self.env_var, self.tool_name
         )
+    }
+}
+
+impl ToolConfigError {
+    /// For callers that resolve from more than the environment alone.
+    pub fn new(tool_name: &str, env_var: &str) -> Self {
+        Self {
+            tool_name: tool_name.to_string(),
+            env_var: env_var.to_string(),
+        }
     }
 }
 
 impl std::error::Error for ToolConfigError {}
 
 impl CliLauncher {
-    /// Resolves the tool path from `env_var`; blank or missing is an error.
-    pub fn resolve(tool_name: &str, env_var: &str) -> Result<Self, ToolConfigError> {
-        let value = std::env::var(env_var)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| ToolConfigError {
-                tool_name: tool_name.to_string(),
-                env_var: env_var.to_string(),
-            })?;
-        Ok(Self::with_path(tool_name, value))
-    }
-
-    /// Builds a launcher with an explicit path (tests; the reference only
-    /// resolves from the environment/system property).
+    /// Builds a launcher with an explicit path, e.g. from resolved config.
     pub fn with_path(tool_name: &str, path: impl Into<PathBuf>) -> Self {
         Self {
             tool_name: tool_name.to_string(),
             path: path.into(),
         }
-    }
-
-    pub fn compiler() -> Result<Self, ToolConfigError> {
-        Self::resolve("lisma-compiler-cli", COMPILER_ENV)
-    }
-
-    pub fn runner() -> Result<Self, ToolConfigError> {
-        Self::resolve("simulation-runner-cli", RUNNER_ENV)
-    }
-
-    pub fn grin() -> Result<Self, ToolConfigError> {
-        Self::resolve("grin", GRIN_ENV)
-    }
-
-    pub fn lsp() -> Result<Self, ToolConfigError> {
-        Self::resolve("isma-lsp", LSP_ENV)
     }
 
     pub fn tool_name(&self) -> &str {

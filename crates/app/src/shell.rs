@@ -35,7 +35,6 @@ use isma_domain::{
     external::{
         dtos::{CompilationError, RunSimulationParams},
         facade::SimulationServerFacade,
-        launcher::CliLauncher,
     },
     lisma_text::LismaTextModel,
     models::ErrorInfo,
@@ -87,6 +86,8 @@ pub struct ShellView {
     /// Last window geometry seen during render; persisted on exit.
     last_bounds: Option<Bounds<Pixels>>,
     last_maximized: bool,
+    /// Machine-local tool paths for the GrIn launch and the simulation facade.
+    local_config: crate::config::LocalConfig,
     /// The GrIn chart process, kept so app exit can stop it like the
     /// reference's shutdown hook.
     grin_child: Option<std::process::Child>,
@@ -96,11 +97,18 @@ pub struct ShellView {
 }
 
 impl ShellView {
-    pub fn new(methods: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = cx.new(|_| AppState::new(methods));
-        let facade = CliLauncher::compiler()
+    pub fn new(
+        methods: Vec<String>,
+        local_config: crate::config::LocalConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = cx.new(|_| AppState::new(methods, local_config.clone()));
+        let facade = local_config
+            .compiler()
             .and_then(|compiler| {
-                CliLauncher::runner()
+                local_config
+                    .runner()
                     .map(|runner| Arc::new(SimulationServerFacade::new(compiler, runner)))
             })
             .ok();
@@ -123,6 +131,7 @@ impl ShellView {
             window: window.window_handle(),
             last_bounds: Some(window.bounds()),
             last_maximized: window.is_maximized(),
+            local_config,
             grin_child: None,
             _grin_quit_hook: grin_quit_hook,
         };
@@ -637,12 +646,12 @@ impl ShellView {
         y_axes: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let grin = match CliLauncher::grin() {
+        let grin = match self.local_config.grin() {
             Ok(grin) => grin,
             Err(_) => {
                 self.set_status(
                     format!(
-                        "GrIn is not configured. Set {} to enable chart display.",
+                        "GrIn is not configured. Set {} or the grin key of isma.local.toml to enable chart display.",
                         isma_domain::external::launcher::GRIN_ENV
                     ),
                     cx,
@@ -1179,7 +1188,7 @@ fn export_csv(file: &Path, column_names: &[String], target: &Path) -> Result<(),
 }
 
 fn tool_configuration_message() -> &'static str {
-    "Cannot resolve external tools. Set ISMA_COMPILER_CLI and ISMA_RUNNER_CLI."
+    "Cannot resolve external tools. Set ISMA_COMPILER and ISMA_RUNNER, or the matching keys of isma.local.toml."
 }
 
 /// Collapses a `prompt_for_paths` receiver outcome into the selected paths
@@ -1299,8 +1308,9 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let (shell, context) =
-            cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, context) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         let _ = context.draw(
             point(px(0.0), px(0.0)),
             size(px(1280.0), px(800.0)),
@@ -1315,7 +1325,9 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             shell.update(cx, |shell, cx| shell.new_text(cx));
@@ -1374,7 +1386,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("open-dialog.im2");
         std::fs::write(&path, "d0 x' = 1\n").unwrap();
-        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         shell.update(cx, |shell, cx| shell.open(cx));
         cx.run_until_parked();
         assert!(cx.did_prompt_for_paths());
@@ -1395,7 +1409,9 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         shell.update(cx, |shell, cx| shell.open(cx));
         cx.run_until_parked();
         assert!(cx.did_prompt_for_paths());
@@ -1417,7 +1433,9 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         shell.update(cx, |shell, cx| {
             shell.restore_session(std::slice::from_ref(&path), cx)
         });

@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::launcher::{CliLauncher, ToolConfigError};
+use super::launcher::CliLauncher;
 use super::lsp_transport::{LspTransport, ProcessTransport};
 
 pub struct LspProcessManager {
@@ -16,11 +16,6 @@ pub struct LspProcessManager {
 }
 
 impl LspProcessManager {
-    /// Resolves the script from `ISMA_LSP_SCRIPT`.
-    pub fn from_env() -> Result<Self, ToolConfigError> {
-        Ok(Self::new(CliLauncher::lsp()?))
-    }
-
     pub fn new(launcher: CliLauncher) -> Self {
         Self {
             launcher,

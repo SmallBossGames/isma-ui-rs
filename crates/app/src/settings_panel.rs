@@ -320,7 +320,7 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let state = cx.new(|_| AppState::new(Vec::new()));
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
         let (panel, context) =
             cx.add_window_view(move |window, cx| SettingsPanel::new(state.clone(), window, cx));
         let _ = context.draw(

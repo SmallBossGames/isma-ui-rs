@@ -70,7 +70,7 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 | LSP client: initialize/initialized, didOpen/didChange versioning, semantic-token decode, idempotent didClose, shutdown/exit, 10 s timeout | `LspClient` | `external/lsp.rs` |
 | LSP process transport: `Content-Length` framing, stderr drain, TERM close | `ProcessLspTransport` | `external/lsp_transport.rs` |
 | LSP manager: env resolution, idempotent start, missing-script error | `LspProcessManager` | `external/lsp_manager.rs` |
-| Tool path env resolution (`ISMA_COMPILER_CLI`, `ISMA_RUNNER_CLI`, `ISMA_GRIN_SCRIPT`, `ISMA_LSP_SCRIPT`) + `<tmp>/isma-ui` work dir | `CliLauncher` | `external/launcher.rs` |
+| Tool path env resolution (config keys `compiler`, `runner`, `grin`, `lsp` with `ISMA_`-prefixed env overrides) + `<tmp>/isma-ui` work dir | `CliLauncher` | `external/launcher.rs` |
 
 ## App layer (`crates/app`) — status
 
@@ -88,7 +88,7 @@ launch smoke checks with screenshots of the text editor and the canvas.
 | Settings panel: Initials (Start/End/Step), Integration (Method, Accurate+Accuracy, Stable), Event detection (In use, Gamma, Low border) with enable gates | `SettingsPanelView` (post-restructure) | ✅ `settings_panel.rs` |
 | Error list: collapsed by default; Row / Position / Fragment / Message columns | `ErrorListView` | ✅ `shell.rs` |
 | Process bar: Run button + Tasks popover (In progress with abort; Completed with Show/Export/Remove + details; Failed with error text) | `SimulationProcessBarView`, `TasksPopOverView` | ✅ `shell.rs` |
-| Text editor: LSP highlighting (version counter + stale-snapshot guard), no word wrap, line numbers | `IsmaTextEditor`, `ServerDrivenHighlightingTransformer` | ✅ `editor.rs` + `state.rs`: lazily started `LspProcessManager` (from `ISMA_LSP_SCRIPT`), per-edit background token requests with a version counter, stale responses dropped, server tokens painted over the local tokenizer fallback; best-effort like the reference. Tests: stale guard + span/color mapping |
+| Text editor: LSP highlighting (version counter + stale-snapshot guard), no word wrap, line numbers | `IsmaTextEditor`, `ServerDrivenHighlightingTransformer` | ✅ `editor.rs` + `state.rs`: lazily started `LspProcessManager` (from config key `lsp`), per-edit background token requests with a version counter, stale responses dropped, server tokens painted over the local tokenizer fallback; best-effort like the reference. Tests: stale guard + span/color mapping |
 | Blueprint canvas: modes (idle/add-transition/remove-state/remove-transition), two-click transitions, loops, drag with threshold and ≥0 clamp, inline rename with cascade, arrowhead popover, Main/init protected | `IsmaBlueprintEditor` | ✅ `blueprint_canvas.rs`: mode toolbar (Add state + three toggles with the reference's button labels), two-click transitions and loops, remove-state/remove-transition with reference cascade, inline rename with cascade + uniqueness, alias/predicate popover on arrow click, drag threshold, Main/init protected. Tests: mode flows, cascade, default names |
 | Project lifecycle: open/save/save-as/save-all/close/close-all, session restore from preferences, exit capture | `ProjectService` | ✅ `shell.rs`, `state.rs` |
 | Simulation service: verify + run flow, diagnostics mapped to error rows with fragment names | `SimulationService` | ✅ `shell.rs` |

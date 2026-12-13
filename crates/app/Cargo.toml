@@ -11,7 +11,9 @@ path = "src/main.rs"
 [dependencies]
 isma-domain = { path = "../domain" }
 gpui-kit = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+config = "0.14"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

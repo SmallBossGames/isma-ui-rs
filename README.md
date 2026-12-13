@@ -19,16 +19,27 @@ cargo build --release
 cargo test --workspace
 ```
 
-Tool binaries are resolved from the environment, exactly like the reference
-apps (the isma bundle's `run-ui.sh` sets all four):
+Tool binaries resolve per tool through the `config` crate's layers, the Rust
+counterpart of the Avalonia reference's `appsettings.json` +
+`appsettings.Local.json` pair, with the environment on top:
 
-| Variable | Tool |
-|---|---|
-| `ISMA_COMPILER_CLI` | `lisma-compiler-cli` |
-| `ISMA_RUNNER_CLI` | `simulation-runner-cli` |
-| `ISMA_GRIN_SCRIPT` | GrIn executable (built from `grin-rs`) |
-| `ISMA_LSP_SCRIPT` | ISMA language server |
+| Variable | Config key | Tool |
+|---|---|---|
+| `ISMA_COMPILER` | `compiler` | `lisma-compiler-cli` |
+| `ISMA_RUNNER` | `runner` | `simulation-runner-cli` |
+| `ISMA_GRIN` | `grin` | GrIn executable (built from `grin-rs`) |
+| `ISMA_LSP` | `lsp` | ISMA language server |
 
-Missing variables degrade gracefully: editor keeps local highlighting, Show
-asks for the GrIn path, etc. Preferences live in
+Layers, last winning: `./isma.toml` (committed base, empty values) and
+`./isma.local.toml` (gitignored machine paths), each also looked up in
+`<config dir>/isma-ui-rs/`, then `--config PATH`; finally the `config`
+crate's environment source, so every key also has an `ISMA_`-prefixed
+variable that wins over every file. For an e2e pre-flight check:
+
+```sh
+cargo run -- --check-config   # prints each resolved path; exits 1 if missing
+```
+
+Tools missing from both the environment and the config degrade gracefully:
+editor keeps local highlighting, Show asks for the GrIn path, etc. Preferences live in
 `~/.config/isma-ui-rs/preferences.json` (XDG) and drive session restore.

@@ -223,8 +223,9 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let (shell, _context) =
-            cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        let (shell, _context) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
         let shell = shell.downgrade();
         let opening = cx.update(|cx| {
             gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_window, cx| {
