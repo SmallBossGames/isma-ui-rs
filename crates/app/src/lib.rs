@@ -48,10 +48,21 @@ pub fn run() {
                 .iter()
                 .map(std::path::PathBuf::from)
                 .collect();
+            // Files passed on the command line open on top of the session
+            // restore, like an editor invoked with paths.
+            let cli_paths: Vec<std::path::PathBuf> = std::env::args_os()
+                .skip(1)
+                .map(std::path::PathBuf::from)
+                .collect();
             let opening = gpui_kit::open_window(window_options(cx, &preferences), cx, {
                 move |window, cx| {
                     let shell = cx.new(move |cx| ShellView::new(methods.clone(), window, cx));
-                    shell.update(cx, |shell, cx| shell.restore_session(&session, cx));
+                    shell.update(cx, |shell, cx| {
+                        shell.restore_session(&session, cx);
+                        if !cli_paths.is_empty() {
+                            shell.ingest_paths(&cli_paths, cx);
+                        }
+                    });
                     shell
                 }
             });

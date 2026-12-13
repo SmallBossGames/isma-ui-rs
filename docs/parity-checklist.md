@@ -16,9 +16,30 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 - **XSHD fallback highlighting** (Avalonia embedded `LISMA.xshd`): JavaFX has
   no fallback; Rust falls back to a built-in Lisma tokenizer while the LSP
   session is down or unconfigured — deviation, recorded.
+- **File dialog transport**: the reference apps use native file dialogs; this
+  port goes through gpui's Linux portal path (xdg-desktop-portal). On the
+  development machine the portal receiver stalls before the `OpenFile` call
+  reaches the bus (evidenced by dbus-monitor), so a 12 s watchdog surfaces a
+  status message instead of silence; the dialog itself is blocked upstream
+  (gpui-pre 0.3.16 / ashpd 0.13.13). Deviation, recorded.
+- **Antiparallel transitions** (JavaFX `ARROW_LINE_OFFSET`): every line is
+  shifted perpendicular to its direction, so a pair like `Up <-> Down`
+  draws as two parallel arrows on opposite sides, each separately
+  clickable and each keeping its own predicate; labels sit off the line
+  using the reference's text offsets.
+- **Transition predicate editor** (JavaFX `EditArrowPopOver`): floating
+  popover anchored at the arrow midpoint with the reference's 300 px width,
+  10 px padding and 5 px corner radius, plus elevation; live two-way binding
+  to alias/predicate; closes on Esc, click-away or re-click; the open edge
+  is highlighted in the accent colour.
 - **State-body editor** (JavaFX `BlueprintEvent.OpenStateEditor` /
-  `OpenLoopEditor`): the editor module fires these events but the JavaFX app
-  never handles them (dead events in both apps) — skipped.
+  `OpenLoopEditor` → `IsmaBlueprintEditor.openEditorTab`): implemented —
+  double-clicking a state or a loop arrowhead opens (or focuses) a closable
+  inner editor tab bound to the state/loop body; single-click rename waits
+  out the reference's 200 ms `ClickDisambiguator` delay first.
+- **Command-line paths**: files passed as arguments open at startup on top
+  of the session restore; the reference has no such entry point — extra,
+  recorded.
 - **Preferences location**: JavaFX writes `preferences.json` in the working
   directory; Avalonia writes `~/.config/isma/preferences.json` (XDG). Rust
   writes `~/.config/isma-ui-rs/preferences.json` (XDG) so session restore

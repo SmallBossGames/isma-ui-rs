@@ -126,7 +126,9 @@ impl LspTransport for ProcessTransport {
                 content_length = value.trim().parse::<usize>().ok();
             }
         }
-        let Some(content_length) = content_length.filter(|length| *length > 0) else {
+        // A missing Content-Length is a malformed header; a zero length is a
+        // valid empty message (the reference returns it as an empty string).
+        let Some(content_length) = content_length else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "malformed header: no Content-Length",
@@ -256,5 +258,28 @@ impl LspTransport for FakeTransport {
         let mut state = self.inner.lock().expect("fake lock");
         state.closed = true;
         self.cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake server that frames two messages — an empty one first — then
+    /// stays alive until killed (`exec` so the kill hits the server itself).
+    #[test]
+    fn reads_framed_messages_including_a_zero_length_body() {
+        let script = crate::test_support::write_script(
+            "lsp-transport",
+            "server.sh",
+            r#"
+printf 'Content-Length: 0\r\n\r\nContent-Length: 5\r\n\r\nhello'
+exec sleep 30
+"#,
+        );
+        let transport = ProcessTransport::spawn(&script).unwrap();
+        assert_eq!(transport.read_next().unwrap().as_deref(), Some(""));
+        assert_eq!(transport.read_next().unwrap().as_deref(), Some("hello"));
+        transport.close();
     }
 }

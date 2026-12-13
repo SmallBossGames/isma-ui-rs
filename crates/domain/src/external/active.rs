@@ -62,10 +62,11 @@ impl ActiveSimulation {
 
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
+        // Lossy, as the reference's `decodeToString()`.
         let stderr_handle = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
         });
 
         let result_file = work_dir()?.join(format!("isma-simulation-{}.bin", unique_id()));
@@ -134,7 +135,17 @@ impl ActiveSimulation {
 
     /// Cancels the run: graceful termination of the runner (SIGTERM, two
     /// seconds grace), hard kill as a fallback (Kotlin `CliProcess.terminate`).
+    /// A run that already finished — or whose process `get_result` already
+    /// reaped — is left alone; the reference guards with `isAlive` first.
     pub fn cancel(&self) {
+        {
+            let mut child = self.child.lock().expect("child lock");
+            // `Ok(Some(_))`: exited on its own. `Err`: already reaped — the
+            // pid may belong to another process by now, never signal it.
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+        }
         send_signal(self.pid, "TERM");
         let deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
         while Instant::now() < deadline {
@@ -146,7 +157,11 @@ impl ActiveSimulation {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        send_signal(self.pid, "KILL");
+        // The reference's hard kill is native (`destroyForcibly`); the
+        // `kill` utility is best-effort only, so fall back to the native
+        // kill — a failed signal must never strand the child.
+        let _ = self.child.lock().expect("child lock").kill();
+        let _ = self.child.lock().expect("child lock").wait();
     }
 }
 
@@ -231,4 +246,85 @@ fn read_u16_tee(input: &mut impl Read, sink: &mut impl Write) -> io::Result<u16>
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
     Ok(u16::from_be_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external::launcher::CliLauncher;
+    use std::time::Instant;
+
+    /// One column (TIME), one row at time 0.5, clean exit.
+    fn one_row_payload() -> Vec<u8> {
+        let mut bytes = vec![0u8, 1, 0, 4];
+        bytes.extend_from_slice(b"TIME");
+        bytes.extend_from_slice(&0.5f64.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn streams_rows_and_reports_the_result() {
+        let dir = crate::test_support::temp_dir("active-stream");
+        let payload = dir.join("payload.bin");
+        std::fs::write(&payload, one_row_payload()).unwrap();
+        let script = crate::test_support::write_script(
+            "active-stream",
+            "runner.sh",
+            &format!("cat '{}'", payload.display()),
+        );
+        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
+
+        assert_eq!(simulation.take_time(), Some(0.5));
+        assert_eq!(simulation.take_time(), None); // end of stream
+
+        let result = simulation.get_result().unwrap();
+        assert_eq!(result.column_names, ["TIME"]);
+        assert_eq!(std::fs::read(&result.file).unwrap(), one_row_payload());
+    }
+
+    #[test]
+    fn cancel_after_the_run_finished_returns_immediately() {
+        let dir = crate::test_support::temp_dir("active-cancel-done");
+        let payload = dir.join("payload.bin");
+        std::fs::write(&payload, one_row_payload()).unwrap();
+        let script = crate::test_support::write_script(
+            "active-cancel-done",
+            "runner.sh",
+            &format!("cat '{}'", payload.display()),
+        );
+        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
+        simulation.get_result().unwrap(); // the process exited and was reaped
+
+        // The reference checks `isAlive` before signalling: a finished run
+        // must not spin the two-second grace period, and a reaped process
+        // must not be sent SIGKILL on a possibly recycled pid.
+        let started = Instant::now();
+        simulation.cancel();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cancel_terminates_a_running_simulation() {
+        // `exec` keeps the runner a single process (as the real CLI is): a
+        // plain `sleep 30` would orphan a pipe-holding child that keeps the
+        // result stream open after the runner itself is terminated.
+        let script = crate::test_support::write_script(
+            "active-cancel-running",
+            "runner.sh",
+            "exec sleep 30\n",
+        );
+        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
+
+        let started = Instant::now();
+        simulation.cancel();
+        // SIGTERM ends the process promptly — no hard-kill fallback needed.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The terminated run is a failure: no result, and its file is removed.
+        let result_file = simulation.result_file.clone();
+        assert!(simulation.get_result().is_err());
+        assert!(!result_file.exists());
+    }
 }

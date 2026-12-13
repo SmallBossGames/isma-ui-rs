@@ -9,7 +9,8 @@ use gpui_kit::component::{
     ActiveTheme, Theme, h_flex, label::Label, scroll::ScrollableElement, v_flex,
 };
 use gpui_kit::{
-    Context, FocusHandle, Hsla, IntoElement, KeyDownEvent, Render, WeakEntity, div, prelude::*, px,
+    Context, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, Render, WeakEntity, div,
+    hsla, prelude::*, px,
 };
 use isma_domain::external::lsp::{LspClient, Token};
 
@@ -72,6 +73,54 @@ const KEYWORDS: &[&str] = &[
 struct Span {
     range: Range<usize>,
     color: Hsla,
+    bold: bool,
+    italic: bool,
+}
+
+/// A styled run of characters in a rendered line.
+#[derive(Clone)]
+struct Segment {
+    text: String,
+    color: Hsla,
+    bold: bool,
+    italic: bool,
+}
+
+/// One painted piece of a line: a text segment or a caret bar.
+enum Part {
+    Text(Segment),
+    Caret,
+}
+
+/// Syntax colors for the editor. The reference paints keywords orange and
+/// bold, numbers blue and comments gray italic (`style.css` of the JavaFX
+/// app); the theme's semantic chrome tokens (`accent`, `button_warning`,
+/// `button_success`) are background-oriented and wash out to near-invisible
+/// pastels as text on the light background, so the editor keeps its own
+/// mode-aware palette instead.
+struct SyntaxPalette {
+    keyword: Hsla,
+    number: Hsla,
+    comment: Hsla,
+}
+
+impl SyntaxPalette {
+    fn from_theme(theme: &Theme) -> Self {
+        // `gpui::hsla` takes hue, saturation and lightness in 0..1.
+        if theme.is_dark() {
+            Self {
+                keyword: hsla(33.0 / 360.0, 0.95, 0.6, 1.0),
+                number: hsla(210.0 / 360.0, 0.9, 0.65, 1.0),
+                comment: theme.colors.muted_foreground,
+            }
+        } else {
+            Self {
+                keyword: hsla(30.0 / 360.0, 0.95, 0.38, 1.0),
+                number: hsla(225.0 / 360.0, 0.85, 0.42, 1.0),
+                comment: theme.colors.muted_foreground,
+            }
+        }
+    }
 }
 
 pub struct TextView {
@@ -83,8 +132,10 @@ pub struct TextView {
     doc_id: Option<String>,
     /// Semantic tokens from the last applied response.
     server_tokens: Vec<Token>,
-    /// Version of the applied response; older responses are dropped.
-    applied_version: u64,
+    /// Version of the most recent token request; replies from older
+    /// requests are dropped so a slow response cannot paint over edited
+    /// text (the reference drops them by comparing its highlight version).
+    latest_version: u64,
     next_version: u64,
 }
 
@@ -98,7 +149,7 @@ impl TextView {
             lsp: None,
             doc_id: None,
             server_tokens: Vec::new(),
-            applied_version: 0,
+            latest_version: 0,
             next_version: 0,
         }
     }
@@ -116,20 +167,24 @@ impl TextView {
             return;
         };
         self.next_version += 1;
+        self.latest_version = self.next_version;
         let version = self.next_version;
         let text = self.text();
-        let _task = cx.spawn(async move |view, cx| {
+        // gpui-pre cancels a Task the moment it is dropped, so the future
+        // must be detached to actually run (a bare `let _task =` would be
+        // dropped when this method returns and never poll).
+        cx.spawn(async move |view, cx| {
             if let Ok(tokens) = client.semantic_tokens(&doc_id, &text) {
                 let _ = view.update(cx, |view, cx| view.apply_tokens(tokens, version, cx));
             }
-        });
+        })
+        .detach();
     }
 
     fn apply_tokens(&mut self, tokens: Vec<Token>, version: u64, cx: &mut Context<Self>) {
-        if version < self.applied_version {
+        if version != self.latest_version {
             return;
         }
-        self.applied_version = version;
         self.server_tokens = tokens;
         cx.notify();
     }
@@ -153,9 +208,12 @@ impl TextView {
                 };
                 let start = byte(token.start_char.max(0) as usize);
                 let end = byte((token.start_char + token.length).max(0) as usize);
+                let (color, bold, italic) = Self::style_for(&token.token_type, theme);
                 Span {
                     range: start..end,
-                    color: Self::color_for(&token.token_type, theme),
+                    color,
+                    bold,
+                    italic,
                 }
             })
             .filter(|span| span.range.start < span.range.end)
@@ -172,17 +230,18 @@ impl TextView {
         Some(kept)
     }
 
-    fn color_for(token_type: &str, theme: &Theme) -> Hsla {
+    /// Style of one server token; the legend only carries `keyword`,
+    /// `comment` and `number`, anything else stays default text.
+    fn style_for(token_type: &str, theme: &Theme) -> (Hsla, bool, bool) {
+        let palette = SyntaxPalette::from_theme(theme);
         if token_type.contains("comment") {
-            theme.colors.muted_foreground
-        } else if token_type.contains("string") {
-            theme.colors.button_success
+            (palette.comment, false, true)
         } else if token_type.contains("number") || token_type.contains("literal") {
-            theme.colors.button_warning
+            (palette.number, false, false)
         } else if token_type.contains("keyword") || token_type.contains("storage") {
-            theme.colors.accent
+            (palette.keyword, true, false)
         } else {
-            theme.colors.foreground
+            (theme.colors.foreground, false, false)
         }
     }
 
@@ -299,10 +358,10 @@ impl TextView {
 
     /// Tokenizes one line into colored spans (byte offsets).
     fn spans(line: &str, theme: &Theme) -> Vec<Span> {
-        let keyword = theme.colors.accent;
-        let number = theme.colors.button_warning;
-        let string = theme.colors.button_success;
-        let comment = theme.colors.muted_foreground;
+        let palette = SyntaxPalette::from_theme(theme);
+        let keyword = palette.keyword;
+        let number = palette.number;
+        let comment = palette.comment;
         let chars: Vec<(usize, char)> = line.char_indices().collect();
         let mut spans = Vec::new();
         let mut index = 0;
@@ -316,20 +375,10 @@ impl TextView {
                 spans.push(Span {
                     range: byte..line.len(),
                     color: comment,
+                    bold: false,
+                    italic: true,
                 });
                 break;
-            }
-            if ch == '"' {
-                let mut end = index + 1;
-                while end < chars.len() && chars[end].1 != '"' {
-                    end += 1;
-                }
-                spans.push(Span {
-                    range: byte..end_byte(end + 1),
-                    color: string,
-                });
-                index = end + 1;
-                continue;
             }
             if ch.is_ascii_digit()
                 || (ch == '.'
@@ -346,6 +395,8 @@ impl TextView {
                 spans.push(Span {
                     range: byte..end_byte(end),
                     color: number,
+                    bold: false,
+                    italic: false,
                 });
                 index = end;
                 continue;
@@ -360,11 +411,8 @@ impl TextView {
                     spans.push(Span {
                         range: byte..end_byte(end),
                         color: keyword,
-                    });
-                } else if word.starts_with(char::is_uppercase) {
-                    spans.push(Span {
-                        range: byte..end_byte(end),
-                        color: string,
+                        bold: true,
+                        italic: false,
                     });
                 }
                 index = end;
@@ -375,56 +423,142 @@ impl TextView {
         spans
     }
 
-    fn render_line(&self, index: usize, line: &str, theme: &Theme) -> gpui_kit::AnyElement {
+    /// Painted pieces of one line: the token segments with the caret bar
+    /// spliced in at the caret byte offset.
+    fn line_parts(
+        line: &str,
+        spans: &[Span],
+        caret_byte: Option<usize>,
+        theme: &Theme,
+    ) -> Vec<Part> {
+        // Expand spans to whole-line segments so gaps keep the default
+        // style.
         let foreground = theme.colors.foreground;
-        let spans = self
-            .server_spans(index, line, theme)
-            .unwrap_or_else(|| Self::spans(line, theme));
-        // Expand to whole-line segments so gaps keep the default color.
-        let mut segments: Vec<(String, Hsla)> = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
         let mut cursor = 0;
-        for span in &spans {
+        for span in spans {
             if span.range.start > cursor {
-                segments.push((line[cursor..span.range.start].to_string(), foreground));
+                segments.push(Segment {
+                    text: line[cursor..span.range.start].to_string(),
+                    color: foreground,
+                    bold: false,
+                    italic: false,
+                });
             }
-            segments.push((line[span.range.clone()].to_string(), span.color));
+            segments.push(Segment {
+                text: line[span.range.clone()].to_string(),
+                color: span.color,
+                bold: span.bold,
+                italic: span.italic,
+            });
             cursor = span.range.end;
         }
         if cursor < line.len() {
-            segments.push((line[cursor..].to_string(), foreground));
+            segments.push(Segment {
+                text: line[cursor..].to_string(),
+                color: foreground,
+                bold: false,
+                italic: false,
+            });
         }
         if segments.is_empty() {
-            segments.push((String::new(), foreground));
-        }
-
-        let caret_byte = (self.caret.0 == index).then(|| Self::byte_at(line, self.caret.1));
-        let mut content = h_flex().flex_1();
-        let mut placed = caret_byte.is_none();
-        let mut consumed = 0;
-        for (text, color) in segments {
-            let length = text.len();
-            let split = caret_byte.and_then(|caret| {
-                (caret > consumed && caret < consumed + length).then(|| caret - consumed)
+            segments.push(Segment {
+                text: String::new(),
+                color: foreground,
+                bold: false,
+                italic: false,
             });
+        }
+        Self::splice_caret(&segments, caret_byte)
+    }
+
+    /// Splices the caret bar into the segment list at `caret_byte`; the bar
+    /// lands at any offset, including 0 and the end of the line. A run of
+    /// whitespace immediately before the bar is absorbed into the preceding
+    /// segment, so the caret sits flush against the token it follows instead
+    /// of after a bare space run (which would otherwise push the bar one
+    /// part further right).
+    fn splice_caret(segments: &[Segment], caret_byte: Option<usize>) -> Vec<Part> {
+        let mut parts: Vec<Part> = Vec::new();
+        let mut consumed = 0;
+        let mut placed = caret_byte.is_none();
+        for segment in segments {
+            let length = segment.text.len();
+            let split = if placed {
+                None
+            } else {
+                caret_byte
+                    .filter(|caret| *caret >= consumed && *caret <= consumed + length)
+                    .map(|caret| caret - consumed)
+            };
             match split {
                 Some(offset) => {
-                    let head = &text[..offset];
-                    let tail = &text[offset..];
-                    content = content
-                        .child(Label::new(head).text_color(color).font_family("monospace"))
-                        .child(div().w(px(2.0)).self_stretch().bg(theme.colors.caret))
-                        .child(Label::new(tail).text_color(color).font_family("monospace"));
+                    if offset > 0 {
+                        let head = &segment.text[..offset];
+                        // Fold a whitespace-only run into the preceding segment
+                        // so the caret lands directly after that token;
+                        // otherwise emit it as its own run.
+                        if head.chars().all(char::is_whitespace)
+                            && matches!(parts.last(), Some(Part::Text(_)))
+                        {
+                            if let Some(Part::Text(previous)) = parts.last_mut() {
+                                previous.text.push_str(head);
+                            }
+                        } else {
+                            parts.push(Part::Text(Segment {
+                                text: head.to_string(),
+                                ..segment.clone()
+                            }));
+                        }
+                    }
+                    parts.push(Part::Caret);
+                    if offset < length {
+                        parts.push(Part::Text(Segment {
+                            text: segment.text[offset..].to_string(),
+                            ..segment.clone()
+                        }));
+                    }
                     placed = true;
                 }
-                None => {
-                    content =
-                        content.child(Label::new(text).text_color(color).font_family("monospace"));
-                }
+                None => parts.push(Part::Text(segment.clone())),
             }
             consumed += length;
         }
-        if !placed && caret_byte == Some(consumed) {
-            content = content.child(div().w(px(2.0)).self_stretch().bg(theme.colors.caret));
+        parts
+    }
+
+    fn render_line(
+        &self,
+        index: usize,
+        line: &str,
+        theme: &Theme,
+        show_caret: bool,
+    ) -> gpui_kit::AnyElement {
+        let spans = self
+            .server_spans(index, line, theme)
+            .unwrap_or_else(|| Self::spans(line, theme));
+        let caret_byte =
+            (show_caret && self.caret.0 == index).then(|| Self::byte_at(line, self.caret.1));
+        let font = theme.mono_font_family.clone();
+        let mut content = h_flex().flex_1();
+        for part in Self::line_parts(line, &spans, caret_byte, theme) {
+            content = match part {
+                Part::Text(segment) => {
+                    let mut label = Label::new(segment.text)
+                        .text_color(segment.color)
+                        .font_family(font.clone());
+                    if segment.bold {
+                        label = label.font_weight(FontWeight::BOLD);
+                    }
+                    if segment.italic {
+                        label = label.italic();
+                    }
+                    content.child(label)
+                }
+                Part::Caret => {
+                    content.child(div().w(px(2.0)).self_stretch().bg(theme.colors.caret))
+                }
+            };
         }
 
         h_flex()
@@ -436,7 +570,7 @@ impl TextView {
                     .text_right()
                     .text_sm()
                     .text_color(theme.colors.muted_foreground)
-                    .font_family("monospace"),
+                    .font_family(font),
             )
             .child(content)
             .into_any_element()
@@ -446,10 +580,13 @@ impl TextView {
 impl Render for TextView {
     fn render(
         &mut self,
-        _window: &mut gpui_kit::Window,
+        window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        // The caret is part of the editing surface: only the focused editor
+        // shows it, like the reference's CodeArea.
+        let show_caret = self.focus_handle.is_focused(window);
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let weak_click = weak.clone();
         v_flex()
@@ -470,7 +607,7 @@ impl Render for TextView {
                 self.lines
                     .iter()
                     .enumerate()
-                    .map(|(index, line)| self.render_line(index, line, theme)),
+                    .map(|(index, line)| self.render_line(index, line, theme, show_caret)),
             )
             .overflow_y_scrollbar()
     }
@@ -529,16 +666,127 @@ mod tests {
         });
     }
 
+    /// The sample project from the user report: keywords, numbers, a block
+    /// comment, a line comment and a string.
+    const SAMPLE: &str = "const a = 1.5;\nx(t0) = 2;\nstate Main (x0) {\n    /* block\n       comment */\n    x' = -a * x;\n}\n// line comment\nconst b = 7;\nif x0 > 0 then \"hello world\" else 42;\n";
+
     #[gpui_kit::test]
-    fn keywords_are_colored(cx: &mut TestAppContext) {
+    fn sample_file_renders_a_focused_frame(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (view, context) = cx.add_window_view(|_window, cx| TextView::new(SAMPLE, cx));
+        let _ = context.draw(
+            gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+            gpui_kit::size(gpui_kit::px(800.0), gpui_kit::px(600.0)),
+            move |window, cx| {
+                let focus = view.read(cx).focus_handle.clone();
+                focus.focus(window, cx);
+                view.clone().into_any_element()
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keywords_are_colored_with_the_readable_palette(cx: &mut TestAppContext) {
         let editor = editor(cx, "");
         editor.read_with(cx, |_, cx| {
-            let spans = TextView::spans("let x = 1", cx.theme());
+            let theme = cx.theme();
+            let palette = SyntaxPalette::from_theme(theme);
+            let spans = TextView::spans("let x = 1", theme);
             assert!(
                 spans
                     .iter()
-                    .any(|span| span.color == cx.theme().colors.accent)
+                    .any(|span| span.color == palette.keyword && span.bold)
             );
+            // The chrome token `accent` is a pastel background color: using
+            // it as text color made keywords invisible on the light theme.
+            assert!(!spans.iter().any(|span| span.color == theme.colors.accent));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_tokenizer_colors_the_sample_like_the_reference(cx: &mut TestAppContext) {
+        let editor = editor(cx, "");
+        editor.read_with(cx, |_, cx| {
+            let theme = cx.theme();
+            let palette = SyntaxPalette::from_theme(theme);
+            let spans = TextView::spans("const b = 7;", theme);
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.range == (0..5) && span.color == palette.keyword && span.bold)
+            );
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.range == (10..11) && span.color == palette.number)
+            );
+            // Numbers used to paint with `button_warning`, a pastel button
+            // background: near-invisible as text on the light theme.
+            assert!(
+                !spans
+                    .iter()
+                    .any(|span| span.color == theme.colors.button_warning)
+            );
+            let comment = TextView::spans("// line comment", theme);
+            assert_eq!(comment.len(), 1);
+            assert_eq!(comment[0].color, palette.comment);
+            assert!(comment[0].italic);
+            // The reference leaves strings and identifiers default text.
+            assert!(TextView::spans("\"hello world\" Main", theme).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn palette_is_readable_on_both_theme_modes(cx: &mut TestAppContext) {
+        let editor = editor(cx, "");
+        editor.read_with(cx, |_, cx| {
+            // The palette used to read chrome tokens whose light-theme
+            // values are pastel backgrounds: keywords and numbers came out
+            // near-invisible. Light syntax colors must stay dark, dark
+            // ones light; a unit mistake clamps to white/black and fails.
+            let light = SyntaxPalette::from_theme(cx.theme());
+            assert!(light.keyword.l <= 0.5, "keyword washed out");
+            assert!(light.number.l <= 0.5, "number washed out");
+            let mut dark = cx.theme().clone();
+            dark.mode = gpui_kit::component::theme::ThemeMode::Dark;
+            dark.colors =
+                std::sync::Arc::unwrap_or_clone(gpui_kit::component::theme::ThemeColor::dark());
+            let dark = SyntaxPalette::from_theme(&dark);
+            assert!(dark.keyword.l >= 0.5, "keyword invisible on dark");
+            assert!(dark.number.l >= 0.5, "number invisible on dark");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn caret_lands_at_line_start_mid_token_and_end(cx: &mut TestAppContext) {
+        let editor = editor(cx, "");
+        editor.read_with(cx, |_, cx| {
+            let theme = cx.theme();
+            let spans = TextView::spans("let x = 1", theme);
+            // A caret at byte 0 used to be dropped entirely.
+            let parts = TextView::line_parts("let x = 1", &spans, Some(0), theme);
+            assert!(matches!(parts.first(), Some(Part::Caret)));
+            let parts = TextView::line_parts("let x = 1", &spans, Some(4), theme);
+            assert!(matches!(parts.get(1), Some(Part::Caret)));
+            let parts = TextView::line_parts("let x = 1", &spans, Some(9), theme);
+            assert!(matches!(parts.last(), Some(Part::Caret)));
+            // Exactly one caret per line, and none when unfocused.
+            let parts = TextView::line_parts("let x = 1", &spans, Some(5), theme);
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter(|part| matches!(part, Part::Caret))
+                    .count(),
+                1
+            );
+            let parts = TextView::line_parts("let x = 1", &spans, None, theme);
+            assert!(!parts.iter().any(|part| matches!(part, Part::Caret)));
+            let parts = TextView::line_parts("", &[], Some(0), theme);
+            assert!(matches!(parts.as_slice(), [Part::Caret]));
         });
     }
 }
@@ -574,15 +822,19 @@ mod lsp_tests {
             length: 1,
             token_type: "number".into(),
         }];
-        editor.update(cx, |editor, cx| editor.apply_tokens(fresh.clone(), 2, cx));
+        // A request for version 2 is in flight; a late reply for version 1
+        // must not paint over text edited after that request was sent.
+        editor.update(cx, |editor, _| editor.latest_version = 2);
         editor.update(cx, |editor, cx| editor.apply_tokens(old.clone(), 1, cx));
+        assert!(editor.update(cx, |editor, _| editor.server_tokens.is_empty()));
+        editor.update(cx, |editor, cx| editor.apply_tokens(fresh.clone(), 2, cx));
         let applied = editor.update(cx, |editor, _| editor.server_tokens.clone());
         assert_eq!(applied, fresh);
     }
 
     #[gpui_kit::test]
-    fn server_tokens_color_their_spans(cx: &mut TestAppContext) {
-        let editor = editor(cx, "let x = 1\n");
+    fn server_tokens_color_their_spans_across_lines(cx: &mut TestAppContext) {
+        let editor = editor(cx, "let x = 1\nstate Main {\n}\n");
         let tokens = vec![
             Token {
                 line: 0,
@@ -596,17 +848,42 @@ mod lsp_tests {
                 length: 1,
                 token_type: "number".into(),
             },
+            Token {
+                line: 1,
+                start_char: 0,
+                length: 5,
+                token_type: "keyword".into(),
+            },
         ];
+        editor.update(cx, |editor, _| editor.latest_version = 1);
         editor.update(cx, |editor, cx| editor.apply_tokens(tokens, 1, cx));
-        let (spans, accent, warning) = editor.update(cx, |editor, cx| {
+        let (first, second, middle, palette) = editor.update(cx, |editor, cx| {
             let theme = cx.theme();
-            let spans = editor.server_spans(0, editor.line(), theme).unwrap();
-            (spans, theme.colors.accent, theme.colors.button_warning)
+            let palette = SyntaxPalette::from_theme(theme);
+            (
+                editor
+                    .server_spans(0, editor.lines[0].as_str(), theme)
+                    .unwrap(),
+                editor
+                    .server_spans(1, editor.lines[1].as_str(), theme)
+                    .unwrap(),
+                editor
+                    .server_spans(2, editor.lines[2].as_str(), theme)
+                    .unwrap(),
+                palette,
+            )
         });
-        assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].range, 0..3);
-        assert_eq!(spans[0].color, accent);
-        assert_eq!(spans[1].range, 8..9);
-        assert_eq!(spans[1].color, warning);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].range, 0..3);
+        assert_eq!(first[0].color, palette.keyword);
+        assert!(first[0].bold);
+        assert_eq!(first[1].range, 8..9);
+        assert_eq!(first[1].color, palette.number);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].range, 0..5);
+        assert_eq!(second[0].color, palette.keyword);
+        // A line without tokens still paints from the (empty) server answer
+        // instead of falling back to the local tokenizer mid-document.
+        assert!(middle.is_empty());
     }
 }

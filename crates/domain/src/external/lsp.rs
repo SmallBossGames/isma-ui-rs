@@ -75,6 +75,8 @@ pub struct LspClient {
     next_id: AtomicI64,
     state: Mutex<ClientState>,
     closed: Arc<AtomicBool>,
+    /// Re-entry guard for [`LspClient::shutdown`] (`Drop` calls it too).
+    shutting_down: AtomicBool,
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -94,6 +96,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             state: Mutex::new(ClientState::default()),
             closed,
+            shutting_down: AtomicBool::new(false),
             reader: Mutex::new(Some(reader)),
         }
     }
@@ -150,10 +153,19 @@ impl LspClient {
 
     /// Shuts the session down best-effort: `shutdown` + `exit` when the
     /// server was initialized, then close the transport and join the reader.
+    /// Idempotent (the reference guards with a `closed` flag; `Drop` calls
+    /// this too).
     pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if self.state.lock().expect("state lock").initialized {
-            let _ = self.request("shutdown", Value::Null);
-            let _ = self.notify("exit", Value::Null);
+            // The reference sends an empty object — the reference server
+            // parses `params` with `jsonObject`, which throws on `null`.
+            // `closed` must stay false until the response arrives: the
+            // reader loop exits on `closed` and would never deliver it.
+            let _ = self.request("shutdown", json!({}));
+            let _ = self.notify("exit", json!({}));
         }
         self.closed.store(true, Ordering::Release);
         self.transport.close();
@@ -169,7 +181,12 @@ impl LspClient {
         }
         let result = self.request(
             "initialize",
-            json!({"clientInfo": {"name": "isma-ui", "version": "1.0.0"}}),
+            json!({
+                "processId": null,
+                "rootUri": null,
+                "capabilities": {},
+                "clientInfo": {"name": "isma-ui", "version": "1.0"}
+            }),
         )?;
         state.legend = result
             .pointer("/capabilities/semanticTokensProvider/legend/tokenTypes")
@@ -182,7 +199,7 @@ impl LspClient {
                     .collect()
             })
             .unwrap_or_default();
-        let _ = self.notify("initialized", Value::Null);
+        let _ = self.notify("initialized", json!({}));
         state.initialized = true;
         Ok(())
     }
@@ -227,6 +244,8 @@ fn document_uri(document_id: &str) -> String {
 
 /// Decodes the relative token stream against the server legend: five integers
 /// per token (line delta, char delta, length, token type, token modifiers).
+/// Within one line the char delta is relative to the previous token's start;
+/// on a new line it is absolute (the reference resets `start` there).
 fn decode_tokens(data: &[Value], legend: &[String]) -> Vec<Token> {
     let mut tokens = Vec::with_capacity(data.len() / 5);
     let mut line: i32 = 0;
@@ -235,14 +254,20 @@ fn decode_tokens(data: &[Value], legend: &[String]) -> Vec<Token> {
         if chunk.len() < 5 {
             break;
         }
-        line += chunk[0].as_i64().unwrap_or_default() as i32;
-        start_char += chunk[1].as_i64().unwrap_or_default() as i32;
+        let delta_line = chunk[0].as_i64().unwrap_or_default() as i32;
+        let delta_start = chunk[1].as_i64().unwrap_or_default() as i32;
+        line += delta_line;
+        start_char = if delta_line == 0 {
+            start_char + delta_start
+        } else {
+            delta_start
+        };
         let length = chunk[2].as_i64().unwrap_or_default() as i32;
         let token_type = usize::try_from(chunk[3].as_i64().unwrap_or_default())
             .ok()
             .and_then(|index| legend.get(index))
             .cloned()
-            .unwrap_or_else(|| "text".to_string());
+            .unwrap_or_else(|| "unknown".to_string());
         tokens.push(Token {
             line,
             start_char,
@@ -394,5 +419,90 @@ mod tests {
             Err(LspError::Response(message)) => assert_eq!(message, "boom"),
             other => panic!("expected error response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multi_line_tokens_reset_the_start_character() {
+        // "kw\ncomment": the second token sits on line 1 at absolute column 3
+        // — the reference resets `start` when the line delta is non-zero.
+        let fake = FakeTransport::new();
+        fake.stub(
+            "initialize",
+            json!({"capabilities": {"semanticTokensProvider": {"legend": {"tokenTypes": ["keyword", "comment"]}}}}),
+        );
+        fake.stub(
+            "textDocument/semanticTokens/full",
+            json!({"data": [0, 2, 2, 0, 0, 1, 3, 7, 1, 0]}),
+        );
+        let client = LspClient::new(fake);
+        let tokens = client.semantic_tokens("doc", "kw\ncomment").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token {
+                    line: 0,
+                    start_char: 2,
+                    length: 2,
+                    token_type: "keyword".to_string(),
+                },
+                Token {
+                    line: 1,
+                    start_char: 3,
+                    length: 7,
+                    token_type: "comment".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn out_of_range_token_type_falls_back_to_unknown() {
+        let fake = FakeTransport::new();
+        fake.stub(
+            "initialize",
+            json!({"capabilities": {"semanticTokensProvider": {"legend": {"tokenTypes": ["keyword"]}}}}),
+        );
+        fake.stub(
+            "textDocument/semanticTokens/full",
+            json!({"data": [0, 0, 3, 9, 0]}),
+        );
+        let client = LspClient::new(fake);
+        let tokens = client.semantic_tokens("doc", "abc").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].token_type, "unknown");
+    }
+
+    #[test]
+    fn lifecycle_messages_carry_object_params() {
+        // The reference server parses `params` with kotlinx `jsonObject`,
+        // which throws on `null` — the reference client always sends `{}`
+        // for `initialized`, `shutdown` and `exit`.
+        let (fake, client) = stubbed_client();
+        client.semantic_tokens("doc", "x").unwrap();
+        client.shutdown();
+        let sent = fake.sent_snapshot();
+        for method in ["initialized", "shutdown", "exit"] {
+            let message = sent
+                .iter()
+                .find(|message| message.contains(&format!("\"{method}\"")))
+                .unwrap_or_else(|| panic!("no {method} message in {sent:?}"));
+            let parsed: serde_json::Value = serde_json::from_str(message).unwrap();
+            assert_eq!(
+                parsed.get("params"),
+                Some(&json!({})),
+                "{method} must carry an empty-object params, got {message}"
+            );
+        }
+        // A second shutdown is a no-op (the reference guards with `closed`).
+        client.shutdown();
+        assert_eq!(
+            sent.iter()
+                .filter(|message| message.contains("\"exit\""))
+                .count(),
+            fake.sent_snapshot()
+                .iter()
+                .filter(|message| message.contains("\"exit\""))
+                .count()
+        );
     }
 }

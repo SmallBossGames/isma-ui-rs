@@ -3,8 +3,12 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use gpui_kit::assets::IconName;
@@ -23,8 +27,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity, IntoElement, Pixels, WeakEntity,
-    Window, div, prelude::*, px,
+    AnyWindowHandle, App, AsyncApp, Bounds, ClickEvent, Context, Entity, IntoElement, Pixels,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
@@ -83,6 +87,12 @@ pub struct ShellView {
     /// Last window geometry seen during render; persisted on exit.
     last_bounds: Option<Bounds<Pixels>>,
     last_maximized: bool,
+    /// The GrIn chart process, kept so app exit can stop it like the
+    /// reference's shutdown hook.
+    grin_child: Option<std::process::Child>,
+    /// Retains the quit hook that stops GrIn; dropping the subscription
+    /// would cancel it.
+    _grin_quit_hook: gpui_kit::Subscription,
 }
 
 impl ShellView {
@@ -95,6 +105,15 @@ impl ShellView {
             })
             .ok();
         let settings = cx.new(|cx| SettingsPanel::new(state.clone(), window, cx));
+        // The reference's shutdown hook stops GrIn when the JVM exits
+        // (`GrinProcessLauncher.kt` registers a hook calling `stop()`); the
+        // subscription is retained so dropping it cannot cancel the hook.
+        let grin_quit_hook = cx.on_app_quit(|this, _| {
+            if let Some(mut child) = this.grin_child.take() {
+                let _ = child.kill();
+            }
+            std::future::ready(())
+        });
         let shell = Self {
             state,
             menu_bar: AppMenuBar::new(cx),
@@ -104,6 +123,8 @@ impl ShellView {
             window: window.window_handle(),
             last_bounds: Some(window.bounds()),
             last_maximized: window.is_maximized(),
+            grin_child: None,
+            _grin_quit_hook: grin_quit_hook,
         };
         let this = cx.entity();
         bind_action::<NewText>(cx, &this, |this, cx| this.new_text(cx));
@@ -147,7 +168,7 @@ impl ShellView {
     }
 
     fn open(&mut self, cx: &mut Context<Self>) {
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let receiver = cx.update(|app| {
                 app.prompt_for_paths(gpui_kit::PathPromptOptions {
                     multiple: true,
@@ -156,12 +177,17 @@ impl ShellView {
                     prompt: None,
                 })
             });
-            let paths = match receiver.await {
-                Ok(Ok(Some(paths))) => paths,
-                _ => return,
-            };
+            let resolved = Arc::new(AtomicBool::new(false));
+            watch_prompt_stall(&shell, &resolved, cx);
+            let (paths, failure) = prompt_paths_result(receiver.await);
+            resolved.store(true, Ordering::Release);
+            if let Some(message) = failure {
+                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
+            }
+            let Some(paths) = paths else { return };
             let _ = shell.update(cx, |shell, cx| shell.ingest_paths(&paths, cx));
-        });
+        })
+        .detach();
     }
 
     /// Reopens the projects of the previous session (preferences file).
@@ -174,7 +200,7 @@ impl ShellView {
 
     /// Reads each path into a project tab; the shape follows the file kind
     /// (`.iscm2` statecharts, `.im2`/`.txt` text, legacy `.im` rejected).
-    fn ingest_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub fn ingest_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         for path in paths {
             let Ok(text) = std::fs::read_to_string(path) else {
                 continue;
@@ -227,7 +253,7 @@ impl ShellView {
 
     fn save_as(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let receiver = cx.update(|app| {
                 app.prompt_for_paths(gpui_kit::PathPromptOptions {
                     multiple: false,
@@ -236,11 +262,15 @@ impl ShellView {
                     prompt: None,
                 })
             });
-            let path = match receiver.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
-            };
-            let Some(path) = path else { return };
+            let resolved = Arc::new(AtomicBool::new(false));
+            watch_prompt_stall(&shell, &resolved, cx);
+            let (paths, failure) = prompt_paths_result(receiver.await);
+            resolved.store(true, Ordering::Release);
+            if let Some(message) = failure {
+                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
+            }
+            let Some(mut paths) = paths else { return };
+            let Some(path) = paths.pop() else { return };
             state.update(cx, |state, cx| {
                 state.sync_editors(cx);
                 if let Some(project) = state.active_mut() {
@@ -250,7 +280,8 @@ impl ShellView {
                 }
             });
             let _ = shell.update(cx, |_, cx| cx.notify());
-        });
+        })
+        .detach();
     }
 
     fn save_all(&mut self, cx: &mut Context<Self>) {
@@ -336,13 +367,13 @@ impl ShellView {
         std::thread::spawn(move || {
             let _ = tx.send(facade.validate_model(&thread_model.full_text));
         });
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let outcome = loop {
                 if let Ok(outcome) = rx.try_recv() {
                     break outcome;
                 }
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
+                    .timer(Duration::from_millis(16))
                     .await;
             };
             state.update(cx, |state, _| match outcome {
@@ -364,7 +395,8 @@ impl ShellView {
                 }
             });
             let _ = shell.update(cx, |_, cx| cx.notify());
-        });
+        })
+        .detach();
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
@@ -449,7 +481,7 @@ impl ShellView {
                 .map_err(|error| error.to_string());
             let _ = event_tx.send(RunEvent::Finished(result));
         });
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             loop {
                 let mut done = false;
                 while let Ok(event) = event_rx.try_recv() {
@@ -504,10 +536,11 @@ impl ShellView {
                 }
                 let _ = shell.update(cx, |_, cx| cx.notify());
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
+                    .timer(Duration::from_millis(16))
                     .await;
             }
-        });
+        })
+        .detach();
     }
 
     /// Cancels the runner process of an in-progress task; the monitor thread
@@ -553,7 +586,7 @@ impl ShellView {
         let Some((file, column_names)) = self.completed_result(task_id, cx) else {
             return;
         };
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let receiver = cx.update(|app| {
                 app.prompt_for_paths(gpui_kit::PathPromptOptions {
                     multiple: false,
@@ -562,11 +595,15 @@ impl ShellView {
                     prompt: None,
                 })
             });
-            let path = match receiver.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
-            };
-            let Some(path) = path else { return };
+            let resolved = Arc::new(AtomicBool::new(false));
+            watch_prompt_stall(&shell, &resolved, cx);
+            let (paths, failure) = prompt_paths_result(receiver.await);
+            resolved.store(true, Ordering::Release);
+            if let Some(message) = failure {
+                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
+            }
+            let Some(mut paths) = paths else { return };
+            let Some(path) = paths.pop() else { return };
             let written = export_csv(&file, &column_names, &path);
             let _ = shell.update(cx, |shell, cx| {
                 shell.set_status(
@@ -577,7 +614,8 @@ impl ShellView {
                     cx,
                 );
             });
-        });
+        })
+        .detach();
     }
 
     /// Opens the select-variables dialog for a finished result; the dialog
@@ -627,9 +665,15 @@ impl ShellView {
             "--charts".to_string(),
             y_axes.join(","),
         ];
-        match grin.command(&args).spawn() {
+        // The reference merges stderr into stdout (`redirectErrorStream(true)`)
+        // and never reads the pipe; discarding both streams keeps the child's
+        // output off the user's terminal without an unread pipe that could
+        // stall the child once its buffer fills.
+        let mut command = grin.command(&args);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        match command.spawn() {
             Ok(child) => {
-                let _ = child;
+                self.grin_child = Some(child);
                 self.set_status("GrIn launched".into(), cx);
             }
             Err(error) => self.set_status(format!("GrIn launch failed: {error}"), cx),
@@ -638,7 +682,7 @@ impl ShellView {
 
     fn store_settings(&mut self, cx: &mut Context<Self>) {
         let parameters = self.state.read(cx).parameters.clone();
-        let _task = cx.spawn(async move |_shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let receiver = cx.update(|app| {
                 app.prompt_for_paths(gpui_kit::PathPromptOptions {
                     multiple: false,
@@ -647,20 +691,35 @@ impl ShellView {
                     prompt: None,
                 })
             });
-            let path = match receiver.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
-            };
-            let Some(path) = path else { return };
-            if let Ok(text) = serde_json::to_string_pretty(&parameters) {
-                let _ = std::fs::write(&path, text);
+            let resolved = Arc::new(AtomicBool::new(false));
+            watch_prompt_stall(&shell, &resolved, cx);
+            let (paths, failure) = prompt_paths_result(receiver.await);
+            resolved.store(true, Ordering::Release);
+            if let Some(message) = failure {
+                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
             }
-        });
+            let Some(mut paths) = paths else { return };
+            let Some(path) = paths.pop() else { return };
+            let stored = match serde_json::to_string_pretty(&parameters) {
+                Ok(text) => std::fs::write(&path, text).map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = shell.update(cx, |shell, cx| {
+                shell.set_status(
+                    match stored {
+                        Ok(()) => format!("Stored settings {}", path.display()),
+                        Err(error) => format!("Could not store settings: {error}"),
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     fn load_settings(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
-        let _task = cx.spawn(async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let receiver = cx.update(|app| {
                 app.prompt_for_paths(gpui_kit::PathPromptOptions {
                     multiple: false,
@@ -669,16 +728,32 @@ impl ShellView {
                     prompt: None,
                 })
             });
-            let path = match receiver.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
+            let resolved = Arc::new(AtomicBool::new(false));
+            watch_prompt_stall(&shell, &resolved, cx);
+            let (paths, failure) = prompt_paths_result(receiver.await);
+            resolved.store(true, Ordering::Release);
+            if let Some(message) = failure {
+                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
+            }
+            let Some(mut paths) = paths else { return };
+            let Some(path) = paths.pop() else { return };
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.set_status(format!("Could not read settings: {error}"), cx)
+                    });
+                    return;
+                }
             };
-            let Some(path) = path else { return };
-            let Ok(text) = std::fs::read_to_string(path) else {
-                return;
-            };
-            let Ok(parameters) = serde_json::from_str::<SimulationParameters>(&text) else {
-                return;
+            let parameters = match serde_json::from_str::<SimulationParameters>(&text) {
+                Ok(parameters) => parameters,
+                Err(error) => {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.set_status(format!("Could not parse settings: {error}"), cx)
+                    });
+                    return;
+                }
             };
             state.update(cx, |state, _| {
                 state.parameters = parameters;
@@ -686,7 +761,8 @@ impl ShellView {
                 state.status_text = "Settings loaded".to_string();
             });
             let _ = shell.update(cx, |_, cx| cx.notify());
-        });
+        })
+        .detach();
     }
 
     // Helpers.
@@ -1106,6 +1182,54 @@ fn tool_configuration_message() -> &'static str {
     "Cannot resolve external tools. Set ISMA_COMPILER_CLI and ISMA_RUNNER_CLI."
 }
 
+/// Collapses a `prompt_for_paths` receiver outcome into the selected paths
+/// plus a user-visible status message. Selecting files yields the paths;
+/// cancelling yields neither; a portal or D-Bus failure (or a dropped
+/// request) yields a status message so the error reaches the status line
+/// instead of vanishing silently.
+fn prompt_paths_result<I: std::fmt::Display, E: std::fmt::Display>(
+    outcome: Result<Result<Option<Vec<PathBuf>>, I>, E>,
+) -> (Option<Vec<PathBuf>>, Option<String>) {
+    match outcome {
+        Ok(Ok(Some(paths))) => (Some(paths), None),
+        Ok(Ok(None)) => (None, None),
+        Ok(Err(error)) => (None, Some(format!("File dialog failed: {error}"))),
+        Err(error) => (None, Some(format!("File dialog failed: {error}"))),
+    }
+}
+
+/// How long a portal request may stay unanswered before the status line
+/// reports the stall: on some sessions the picker stalls before the portal
+/// ever sees it, and silence is not an acceptable outcome.
+const PROMPT_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// The status text for a portal request that never answered.
+fn prompt_stalled_message() -> String {
+    "File dialog did not respond; check that xdg-desktop-portal is running.".to_string()
+}
+
+/// Watches one prompt: if its receiver has not resolved within
+/// [`PROMPT_STALL_TIMEOUT`], the stall becomes status text. Detached like the
+/// prompt task itself, since a dropped Task cancels the future.
+fn watch_prompt_stall(
+    shell: &WeakEntity<ShellView>,
+    resolved: &Arc<AtomicBool>,
+    cx: &mut AsyncApp,
+) {
+    let shell = shell.clone();
+    let resolved = resolved.clone();
+    cx.spawn(async move |cx| {
+        let timer = cx.update(|app| app.background_executor().timer(PROMPT_STALL_TIMEOUT));
+        timer.await;
+        if !resolved.load(Ordering::Acquire) {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.set_status(prompt_stalled_message(), cx)
+            });
+        }
+    })
+    .detach();
+}
+
 /// Routes dispatched actions (menu, key bindings) into the shell. The global
 /// App listener outlives frames, unlike the per-frame window dispatch tree.
 fn bind_action<A: gpui_kit::Action>(
@@ -1162,9 +1286,11 @@ impl Render for ShellView {
 }
 #[cfg(test)]
 mod tests {
+    use std::{path::PathBuf, time::Duration};
+
     use gpui_kit::{IntoElement, TestAppContext, point, px, size};
 
-    use super::ShellView;
+    use super::{PROMPT_STALL_TIMEOUT, ShellView, prompt_paths_result, prompt_stalled_message};
 
     #[gpui_kit::test]
     fn shell_renders_a_frame(cx: &mut TestAppContext) {
@@ -1197,6 +1323,87 @@ mod tests {
         });
         let projects = shell.read_with(cx, |shell, cx| shell.state.read(cx).projects.len());
         assert_eq!(projects, 1);
+    }
+
+    /// The portal outcome seam: selections pass through, cancelling stays
+    /// quiet, and portal or dropped-request failures become status text so
+    /// a broken file picker is visible instead of silent.
+    #[test]
+    fn prompt_failures_surface_status_text() {
+        let (paths, failure) =
+            prompt_paths_result::<std::io::Error, std::io::Error>(Ok(Ok(Some(vec![
+                PathBuf::from("/tmp/a.iscm2"),
+            ]))));
+        assert_eq!(paths, Some(vec![PathBuf::from("/tmp/a.iscm2")]));
+        assert_eq!(failure, None);
+
+        // Cancelling the dialog is a user decision: no paths, no message.
+        let (paths, failure) = prompt_paths_result::<std::io::Error, std::io::Error>(Ok(Ok(None)));
+        assert_eq!(paths, None);
+        assert_eq!(failure, None);
+
+        // Portal errors (missing picker, D-Bus failures) reach the status.
+        let (paths, failure) = prompt_paths_result::<std::io::Error, std::io::Error>(Ok(Err(
+            std::io::Error::other("portal picker missing"),
+        )));
+        assert_eq!(paths, None);
+        assert_eq!(
+            failure.as_deref(),
+            Some("File dialog failed: portal picker missing")
+        );
+
+        // A request dropped before the portal answered (closed channel) is
+        // surfaced the same way.
+        let (paths, failure) = prompt_paths_result::<std::io::Error, std::io::Error>(Err(
+            std::io::Error::other("closed"),
+        ));
+        assert_eq!(paths, None);
+        assert_eq!(failure.as_deref(), Some("File dialog failed: closed"));
+    }
+
+    /// File ▸ Open must survive its spawning method: a dropped Task cancels
+    /// the future, which is why the picker used to vanish silently.
+    #[gpui_kit::test]
+    async fn open_dialog_surfaces_selection(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let dir = std::env::temp_dir().join("isma-ui-rs-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("open-dialog.im2");
+        std::fs::write(&path, "d0 x' = 1\n").unwrap();
+        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        shell.update(cx, |shell, cx| shell.open(cx));
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        let selected = path.clone();
+        cx.simulate_path_prompt_response(move |_| Some(vec![selected]));
+        cx.run_until_parked();
+        let projects = shell.read_with(cx, |shell, cx| shell.state.read(cx).projects.len());
+        assert_eq!(projects, 1);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A portal request that never answers reaches the status line instead of
+    /// hanging silently forever.
+    #[gpui_kit::test]
+    async fn stalled_prompt_surfaces_status(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(Vec::new(), window, cx));
+        shell.update(cx, |shell, cx| shell.open(cx));
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.executor()
+            .advance_clock(PROMPT_STALL_TIMEOUT + Duration::from_secs(1));
+        cx.run_until_parked();
+        let status = shell.read_with(cx, |shell, cx| shell.state.read(cx).status_text.clone());
+        assert_eq!(status, prompt_stalled_message());
     }
 
     #[gpui_kit::test]

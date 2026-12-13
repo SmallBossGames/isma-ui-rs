@@ -77,9 +77,10 @@ impl LismaCompilerCli {
             buf
         });
         let stderr_handle = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            // Lossy, as the reference's `decodeToString()`.
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
         });
 
         // Write the source, then close stdin by dropping the handle.
