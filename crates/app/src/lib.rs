@@ -33,8 +33,7 @@ pub fn run() {
         std::process::exit(config::print_report(&local));
     }
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .with_assets(ExtraIcons)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             // Dialogs and other compound components need the component root
@@ -74,9 +73,11 @@ pub fn run() {
         });
 }
 
-/// Icons missing from the default embedded bundle (106 icons); the lucide
-/// sources for them are embedded here so every `IconName` glyph resolves.
-struct ExtraIcons;
+/// `with_assets` replaces the asset source instead of appending, so the
+/// extra icons and the default component bundle have to be one source: the
+/// lucide sources below fill the gaps in the default embedded bundle
+/// (106 icons), everything else falls through to `gpui_kit::assets::Assets`.
+struct AppAssets;
 
 const EXTRA_ICONS: &[(&str, &[u8])] = &[
     (
@@ -107,16 +108,16 @@ const EXTRA_ICONS: &[(&str, &[u8])] = &[
     ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
 ];
 
-impl gpui_kit::AssetSource for ExtraIcons {
+impl gpui_kit::AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(EXTRA_ICONS
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        if let Some((_, bytes)) = EXTRA_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
+        gpui_kit::AssetSource::load(&gpui_kit::assets::Assets, path)
     }
 
-    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(Vec::new())
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::AssetSource::list(&gpui_kit::assets::Assets, path)
     }
 }
 
