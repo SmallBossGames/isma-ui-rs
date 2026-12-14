@@ -96,6 +96,8 @@ pub struct BlueprintCanvasView {
     arrow_editor_subs: Vec<Subscription>,
     /// Observer of the inline rename input, replaced on every rename.
     rename_sub: Option<Subscription>,
+    /// Set when a rename input just appeared; the next render focuses it.
+    rename_focus_pending: bool,
     /// State whose single click is waiting out the disambiguation delay.
     pending_single: Option<(String, Entity<InputState>)>,
     /// Click count of the last mouse-down, for double-click routing.
@@ -119,6 +121,7 @@ impl BlueprintCanvasView {
             mode: CanvasMode::Idle,
             renaming: None,
             rename_input: None,
+            rename_focus_pending: false,
             arrow_editor: None,
             observers: Vec::new(),
             arrow_editor_subs: Vec::new(),
@@ -343,6 +346,7 @@ impl BlueprintCanvasView {
         self.rename_sub = Some(subscription);
         self.renaming = Some(name);
         self.rename_input = Some(input);
+        self.rename_focus_pending = true;
         cx.notify();
     }
 
@@ -727,6 +731,12 @@ impl BlueprintCanvasView {
                 MouseButton::Left,
                 move |event: &MouseDownEvent, _window, cx| {
                     let _ = weak.update(cx, |view, cx| {
+                        // While a rename field is open the box must not
+                        // start drags or re-arm clicks: the field itself
+                        // handles the interaction.
+                        if view.renaming.is_some() {
+                            return;
+                        }
                         match view.mode.clone() {
                             CanvasMode::AddTransition(_)
                             | CanvasMode::RemoveState
@@ -866,9 +876,20 @@ fn paint_arrow_head(
 impl Render for BlueprintCanvasView {
     fn render(
         &mut self,
-        _window: &mut gpui_kit::Window,
+        window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.rename_focus_pending {
+            self.rename_focus_pending = false;
+            if let Some(input) = self.rename_input.clone() {
+                // Focus after the current dispatch so the field owns the
+                // keyboard as soon as it appears; the reference's inline
+                // rename starts with the field focused.
+                window.defer(cx, move |window, cx| {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                });
+            }
+        }
         let theme = cx.theme();
         let canvas = self.canvas_size();
         let weak = self.weak.clone();
@@ -1236,6 +1257,7 @@ impl Render for BlueprintCanvasView {
                                 let dragged = view.dragging.take();
                                 if clicked
                                     && view.mode == CanvasMode::Idle
+                                    && view.renaming.is_none()
                                     && let Some(name) = dragged
                                 {
                                     if event.click_count >= 2 {
@@ -1278,7 +1300,7 @@ impl Render for BlueprintCanvasView {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        Entity, InputEvent, Modifiers, TestAppContext, point, px,
+        Entity, Focusable, InputEvent, Modifiers, TestAppContext, point, px,
         test::{TestEventExt, TestWindowExt},
     };
     use std::time::Duration;
@@ -1550,6 +1572,20 @@ mod tests {
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.renaming.is_some()));
         let input = view.read_with(cx, |view, _| view.rename_input.clone());
+        // The first frame shows the field; the deferred focus lands after it.
+        let _ = cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+        let focused = cx
+            .update_window(handle.into(), |_, window, cx| {
+                input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            })
+            .unwrap();
+        assert!(
+            focused,
+            "the rename field must own the keyboard when it appears"
+        );
         let _ = cx.update_window(handle.into(), |_, window, cx| {
             if let Some(input) = input {
                 input.update(cx, |input, cx| input.set_value("Z", window, cx));

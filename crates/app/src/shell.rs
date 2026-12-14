@@ -14,7 +14,7 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme,
-    button::Button,
+    button::{Button, ButtonVariants},
     collapsible::Collapsible,
     h_flex,
     label::Label,
@@ -22,13 +22,17 @@ use gpui_kit::component::{
     popover::Popover,
     progress::Progress,
     scroll::ScrollableElement,
+    separator::Separator,
+    spinner::Spinner,
+    status_bar::StatusBar,
     tab::{Tab, TabBar},
+    theme::ColorTokens,
     toolbar::Toolbar,
     v_flex,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, ClickEvent, Context, Entity, IntoElement, Pixels,
-    WeakEntity, Window, div, prelude::*, px,
+    AnyWindowHandle, App, AsyncApp, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement,
+    Pixels, WeakEntity, Window, div, prelude::*, px,
 };
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
@@ -500,13 +504,15 @@ impl ShellView {
                                 state.errors = errors;
                                 state.is_running = false;
                                 state.status_text = "Compilation failed".to_string();
+                                finish_task(state, task_id, Err("Compilation failed".into()));
                             });
                             done = true;
                         }
                         RunEvent::Failed(message) => {
                             state.update(cx, |state, _| {
                                 state.is_running = false;
-                                state.status_text = message;
+                                state.status_text = message.clone();
+                                finish_task(state, task_id, Err(message));
                             });
                             done = true;
                         }
@@ -518,6 +524,7 @@ impl ShellView {
                                     progress: 0.0,
                                     simulation_id: Some(simulation_id),
                                     status: TaskStatus::InProgress,
+                                    details_open: false,
                                 });
                                 state.status_text = "Running...".to_string();
                             });
@@ -532,15 +539,26 @@ impl ShellView {
                             });
                         }
                         RunEvent::Finished(result) => {
+                            let status_text = match &result {
+                                Ok(_) => format!("Task #{task_id} completed"),
+                                // The failure indicator in the status bar
+                                // owns the message; nothing stale may remain.
+                                Err(_) => String::new(),
+                            };
                             state.update(cx, |state, _| {
                                 finish_task(state, task_id, result);
                                 state.is_running = false;
+                                state.status_text = status_text;
                             });
                             done = true;
                         }
                     }
                 }
                 if done {
+                    // The final state change (progress cleared, status
+                    // updated) needs its own notification: the loop's
+                    // periodic notify never runs again after the break.
+                    let _ = shell.update(cx, |_, cx| cx.notify());
                     break;
                 }
                 let _ = shell.update(cx, |_, cx| cx.notify());
@@ -550,6 +568,15 @@ impl ShellView {
             }
         })
         .detach();
+    }
+
+    /// Expands or collapses a completed task's statistics block.
+    fn toggle_task_details(&mut self, task_id: usize, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, _| {
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == task_id) {
+                task.details_open = !task.details_open;
+            }
+        });
     }
 
     /// Cancels the runner process of an in-progress task; the monitor thread
@@ -977,129 +1004,394 @@ impl ShellView {
             .into_any_element()
     }
 
+    /// The bottom status bar: the run command, the live runner state, and
+    /// the tasks popover with a badge counting in-flight simulations.
     fn render_process_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let shell: WeakEntity<ShellView> = cx.entity().downgrade();
-        let status = self.state.read(cx).status_text.clone();
-        let progress = self
-            .state
-            .read(cx)
+        let state = self.state.read(cx);
+        let status_text = state.status_text.clone();
+        let tasks_open = state.tasks_open;
+        let running: Vec<&Task> = state
             .tasks
             .iter()
-            .find_map(|task| match &task.status {
-                TaskStatus::InProgress => Some(task.progress),
-                _ => None,
-            });
-        h_flex()
-            .items_center()
-            .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .px_2()
-            .py_1()
-            .child(
+            .filter(|task| matches!(task.status, TaskStatus::InProgress))
+            .collect();
+        let failed: Vec<&Task> = state
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
+            .collect();
+        let tasks_state = self.state.clone();
+        let run_shell = shell.clone();
+        let popover_shell: WeakEntity<ShellView> = cx.entity().downgrade();
+
+        StatusBar::new()
+            .left(
                 Button::new("run")
                     .icon(IconName::Play)
-                    .tooltip("Run")
+                    .tooltip("Run simulation")
                     .on_click(move |_: &ClickEvent, _, cx| {
-                        let _ = shell.update(cx, |shell, cx| shell.run(cx));
+                        let _ = run_shell.update(cx, |shell, cx| shell.run(cx));
                     }),
             )
-            .child(Label::new(status).text_color(cx.theme().muted_foreground))
-            .when_some(progress, |this, progress| {
-                this.child(Progress::new("run-progress").value(progress).flex_1())
-            })
-            .child({
-                let tasks_state = self.state.clone();
-                let popover_shell: WeakEntity<ShellView> = cx.entity().downgrade();
+            .left(run_state_cluster(
+                &running,
+                &failed,
+                &status_text,
+                &shell,
+                cx,
+            ))
+            .right(
                 Popover::new("tasks-popover")
-                    .trigger(
-                        Button::new("tasks")
+                    .trigger({
+                        let mut tasks_button = Button::new("tasks")
                             .icon(IconName::Inbox)
-                            .tooltip("Tasks")
+                            .tooltip("Simulation tasks")
                             .outline()
-                            .compact(),
-                    )
-                    .content(move |_, _, cx| {
-                        let tasks = tasks_state.read(cx);
-                        v_flex()
-                            .gap_1()
-                            .w(px(360.0))
-                            .when(tasks.tasks.is_empty(), |this| {
-                                this.child(
-                                    Label::new("No tasks")
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                            })
-                            .children(
-                                tasks
-                                    .tasks
-                                    .iter()
-                                    .map(|task| task_row(task, &popover_shell, cx)),
-                            )
+                            .compact();
+                        if !running.is_empty() {
+                            tasks_button = tasks_button.label(running.len().to_string());
+                        }
+                        tasks_button
                     })
-            })
+                    .open(tasks_open)
+                    .on_open_change(move |open, _, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.state.update(cx, |state, _| state.tasks_open = *open);
+                        });
+                    })
+                    .content(move |_, _, cx| {
+                        let tasks = tasks_state.read(cx).tasks.clone();
+                        let colors = cx.theme().semantic_tokens().colors;
+                        render_tasks_popover(tasks, popover_shell.clone(), colors)
+                    }),
+            )
             .into_any_element()
     }
 }
 
-/// One row of the tasks popover: status-specific controls and details.
-fn task_row(task: &Task, popover_shell: &WeakEntity<ShellView>, cx: &App) -> impl IntoElement {
-    let id = task.id;
-    let action_button =
-        |label: &'static str, id_prefix: &'static str, popover_shell: &WeakEntity<ShellView>| {
-            let shell = popover_shell.clone();
-            Button::new((id_prefix, id))
-                .label(label)
-                .outline()
-                .compact()
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    let _ = shell.update(cx, |shell, cx| match id_prefix {
-                        "abort-task" => shell.abort_task(id, cx),
-                        "show-task" => shell.show_task(id, window, cx),
-                        "export-task" => shell.export_task(id, cx),
-                        _ => shell.remove_task(id, cx),
-                    });
-                })
-        };
-    let mut row = v_flex()
-        .gap_1()
-        .child(Label::new(task.name.clone()).text_sm());
-    match &task.status {
-        TaskStatus::InProgress => {
-            row = row.child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Progress::new(("task-progress", id))
-                            .value(task.progress)
-                            .flex_1(),
-                    )
-                    .child(action_button("Abort", "abort-task", popover_shell)),
-            );
-        }
-        TaskStatus::Completed { details, .. } => {
-            row = row
-                .child(
-                    Label::new(details.clone())
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(action_button("Show", "show-task", popover_shell))
-                        .child(action_button("Export", "export-task", popover_shell))
-                        .child(action_button("Remove", "remove-task", popover_shell)),
-                );
-        }
-        TaskStatus::Failed(message) => {
-            row = row
-                .child(Label::new(message.clone()).text_sm())
-                .child(action_button("Remove", "remove-task", popover_shell));
+/// Live runner state for the status bar: phase plus progress for a single
+/// run, an aggregate spinner for several, the failure count otherwise, and
+/// the last plain status message when nothing is in flight.
+fn run_state_cluster(
+    running: &[&Task],
+    failed: &[&Task],
+    status_text: &str,
+    shell: &WeakEntity<ShellView>,
+    cx: &App,
+) -> impl IntoElement {
+    let open_tasks = shell.clone();
+    let mut cluster = h_flex().items_center().gap_2();
+    if let Some(task) = running.first() {
+        let compiling = task.simulation_id.is_none();
+        if running.len() == 1 {
+            let phase = if compiling {
+                "Compiling…"
+            } else {
+                "Simulating…"
+            };
+            cluster.extend(vec![
+                Label::new(phase)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .into_any_element(),
+                (if compiling {
+                    Spinner::new().into_any_element()
+                } else {
+                    Progress::new(("run-progress", task.id))
+                        // The widget's scale is percent (0..100); task
+                        // progress is a 0..1 fraction.
+                        .value(task.progress * 100.0)
+                        .w_64()
+                        .into_any_element()
+                }),
+            ]);
+        } else {
+            cluster.extend(vec![
+                Spinner::new().into_any_element(),
+                Label::new(format!("{} tasks running", running.len()))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .into_any_element(),
+            ]);
         }
     }
+    if !failed.is_empty() {
+        let count = failed.len();
+        if running.is_empty() {
+            cluster = cluster.child(
+                Button::new("open-failed")
+                    .ghost()
+                    .compact()
+                    .label(format!("{count} failed"))
+                    .text_color(cx.theme().semantic_tokens().colors.destructive)
+                    .tooltip("Open simulation tasks")
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let _ = open_tasks.update(cx, |shell, cx| {
+                            shell.state.update(cx, |state, _| state.tasks_open = true);
+                        });
+                    }),
+            );
+        } else {
+            cluster = cluster.child(
+                Label::new(format!("{count} failed"))
+                    .text_sm()
+                    .text_color(cx.theme().semantic_tokens().colors.destructive),
+            );
+        }
+    }
+    if running.is_empty() && failed.is_empty() && !status_text.is_empty() {
+        cluster = cluster.child(
+            Label::new(status_text)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+        );
+    }
+    cluster
+}
+
+/// The tasks popover: tasks grouped by status, sections hidden while empty.
+/// Owned inputs so the returned element outlives the popover's render call.
+fn render_tasks_popover(
+    tasks: Vec<Task>,
+    shell: WeakEntity<ShellView>,
+    colors: ColorTokens,
+) -> impl IntoElement {
+    let in_progress: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::InProgress))
+        .collect();
+    let completed: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Completed { .. }))
+        .collect();
+    let failed: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
+        .collect();
+    v_flex()
+        .w_96()
+        .p_2()
+        .gap_1()
+        .max_h(px(420.0))
+        .overflow_y_scrollbar()
+        .when(
+            in_progress.is_empty() && completed.is_empty() && failed.is_empty(),
+            |this| {
+                this.child(
+                    Label::new("No simulation tasks")
+                        .text_sm()
+                        .text_color(colors.muted_foreground),
+                )
+            },
+        )
+        .when(!in_progress.is_empty(), |this| {
+            this.child(section_header("In progress", in_progress.len()))
+                .children(
+                    in_progress
+                        .iter()
+                        .map(|task| in_progress_row(task, &shell, &colors)),
+                )
+        })
+        .when(!completed.is_empty(), |this| {
+            this.child(Separator::horizontal().my_1())
+                .child(section_header("Completed", completed.len()))
+                .children(
+                    completed
+                        .iter()
+                        .map(|task| completed_row(task, &shell, &colors)),
+                )
+        })
+        .when(!failed.is_empty(), |this| {
+            this.child(Separator::horizontal().my_1())
+                .child(section_header("Failed", failed.len()))
+                .children(failed.iter().map(|task| failed_row(task, &shell, &colors)))
+        })
+}
+
+fn section_header(name: &str, count: usize) -> impl IntoElement {
+    Label::new(format!("{name} ({count})"))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn in_progress_row(
+    task: &Task,
+    shell: &WeakEntity<ShellView>,
+    colors: &ColorTokens,
+) -> impl IntoElement {
+    let id = task.id;
+    let abort_shell = shell.clone();
+    let phase = if task.simulation_id.is_none() {
+        "Compiling…"
+    } else {
+        "Simulating…"
+    };
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Label::new(format!("Task #{id}"))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .child(
+                    Label::new(phase)
+                        .text_sm()
+                        .text_color(colors.muted_foreground),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new(("abort-task", id))
+                        .icon(IconName::X)
+                        .tooltip("Abort task")
+                        .ghost()
+                        .compact()
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            let _ = abort_shell.update(cx, |shell, cx| shell.abort_task(id, cx));
+                        }),
+                ),
+        )
+        .child(
+            // Percent scale, as above; a raw fraction would render a ~0% bar.
+            Progress::new(("task-progress", id)).value(task.progress * 100.0),
+        )
+}
+
+fn completed_row(
+    task: &Task,
+    shell: &WeakEntity<ShellView>,
+    colors: &ColorTokens,
+) -> impl IntoElement {
+    let id = task.id;
+    let details = match &task.status {
+        TaskStatus::Completed { details, .. } => details.clone(),
+        _ => String::new(),
+    };
+    let details_open = task.details_open;
+    let toggle_shell = shell.clone();
+    let show_shell = shell.clone();
+    let export_shell = shell.clone();
+    let remove_shell = shell.clone();
+    let mut row = v_flex().gap_1().child(
+        h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Label::new(format!("Task #{id}"))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new(("toggle-details", id))
+                    .icon(if details_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .tooltip(if details_open {
+                        "Hide details"
+                    } else {
+                        "Details"
+                    })
+                    .ghost()
+                    .compact()
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let _ =
+                            toggle_shell.update(cx, |shell, cx| shell.toggle_task_details(id, cx));
+                    }),
+            )
+            .child(
+                Button::new(("show-task", id))
+                    .label("Show")
+                    .ghost()
+                    .compact()
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let _ = show_shell.update(cx, |shell, cx| shell.show_task(id, window, cx));
+                    }),
+            )
+            .child(
+                Button::new(("export-task", id))
+                    .label("Export")
+                    .ghost()
+                    .compact()
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let _ = export_shell.update(cx, |shell, cx| shell.export_task(id, cx));
+                    }),
+            )
+            .child(
+                Button::new(("remove-task", id))
+                    .label("Remove")
+                    .ghost()
+                    .compact()
+                    .text_color(colors.destructive)
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let _ = remove_shell.update(cx, |shell, cx| shell.remove_task(id, cx));
+                    }),
+            ),
+    );
+    if details_open {
+        row = row.child(
+            Label::new(details)
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .w_full(),
+        );
+    }
     row
+}
+
+fn failed_row(
+    task: &Task,
+    shell: &WeakEntity<ShellView>,
+    colors: &ColorTokens,
+) -> impl IntoElement {
+    let id = task.id;
+    let message = match &task.status {
+        TaskStatus::Failed(message) => message.clone(),
+        _ => String::new(),
+    };
+    let remove_shell = shell.clone();
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            Label::new(format!("Task #{id}"))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(
+            Label::new(ellipsis(&message, 40))
+                .text_sm()
+                .text_color(colors.destructive)
+                .flex_1()
+                .overflow_x_hidden(),
+        )
+        .child(
+            Button::new(("remove-task", id))
+                .label("Remove")
+                .ghost()
+                .compact()
+                .text_color(colors.destructive)
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    let _ = remove_shell.update(cx, |shell, cx| shell.remove_task(id, cx));
+                }),
+        )
+}
+
+/// Single-line truncation with a real ellipsis character.
+fn ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(max_chars - 1).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 fn run_params(parameters: &SimulationParameters, model_id: String) -> RunSimulationParams {
@@ -1299,7 +1591,71 @@ mod tests {
 
     use gpui_kit::{IntoElement, TestAppContext, point, px, size};
 
-    use super::{PROMPT_STALL_TIMEOUT, ShellView, prompt_paths_result, prompt_stalled_message};
+    use super::{
+        PROMPT_STALL_TIMEOUT, ShellView, ellipsis, prompt_paths_result, prompt_stalled_message,
+    };
+    use crate::state::{Task, TaskStatus};
+
+    #[test]
+    fn ellipsis_truncates_with_a_character() {
+        assert_eq!(ellipsis("abc", 5), "abc");
+        assert_eq!(ellipsis("abcdef", 4), "abc…");
+        assert_eq!(ellipsis("ab", 2), "ab");
+    }
+
+    #[gpui_kit::test]
+    fn status_bar_renders_every_task_state(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(Vec::new(), Default::default(), window, cx)
+        });
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, _| {
+                state.tasks = vec![
+                    Task {
+                        id: 1,
+                        name: "Task #1".into(),
+                        progress: 0.5,
+                        simulation_id: Some(7),
+                        status: TaskStatus::InProgress,
+                        details_open: false,
+                    },
+                    Task {
+                        id: 2,
+                        name: "Task #2".into(),
+                        progress: 1.0,
+                        simulation_id: Some(8),
+                        status: TaskStatus::Completed {
+                            file: PathBuf::from("/tmp/result.csv"),
+                            column_names: vec!["time".into()],
+                            details: "120 steps".into(),
+                        },
+                        details_open: false,
+                    },
+                    Task {
+                        id: 3,
+                        name: "Task #3".into(),
+                        progress: 0.0,
+                        simulation_id: None,
+                        status: TaskStatus::Failed("runner exited".into()),
+                        details_open: false,
+                    },
+                ];
+                state.tasks_open = true;
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        shell.update(cx, |shell, cx| shell.toggle_task_details(2, cx));
+        assert!(shell.read_with(cx, |shell, cx| shell.state.read(cx).tasks[1].details_open));
+        shell.update(cx, |shell, cx| shell.toggle_task_details(2, cx));
+        assert!(!shell.read_with(cx, |shell, cx| shell.state.read(cx).tasks[1].details_open));
+    }
 
     #[gpui_kit::test]
     fn shell_renders_a_frame(cx: &mut TestAppContext) {

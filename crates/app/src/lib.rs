@@ -32,6 +32,10 @@ pub fn run() {
     if cli.check_config {
         std::process::exit(config::print_report(&local));
     }
+    // The work dir is a per-run cache; entries from earlier sessions are
+    // unreachable from the UI and used to fill tmpfs /tmp until runs started
+    // failing mid-stream.
+    isma_domain::external::launcher::prune_work_dir(std::time::Duration::from_secs(24 * 60 * 60));
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {

@@ -87,6 +87,7 @@ impl Project {
 
 /// One tracked simulation task: the reference's tasks popover entries.
 #[allow(dead_code)]
+#[derive(Clone)]
 pub struct Task {
     pub id: usize,
     pub name: String,
@@ -94,9 +95,12 @@ pub struct Task {
     /// Runner simulation id, set once the run starts; `None` while compiling.
     pub simulation_id: Option<u64>,
     pub status: TaskStatus,
+    /// Whether the completed task's statistics block is expanded.
+    pub details_open: bool,
 }
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub enum TaskStatus {
     InProgress,
     Completed {
@@ -116,6 +120,9 @@ pub struct AppState {
     pub methods: Vec<String>,
     pub errors: Vec<ErrorInfo>,
     pub tasks: Vec<Task>,
+    /// Controlled open state of the tasks popover (the status bar can open
+    /// it from the failure indicator).
+    pub tasks_open: bool,
     pub is_running: bool,
     pub status_text: String,
     /// Set when parameters change outside the settings panel (settings

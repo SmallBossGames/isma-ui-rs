@@ -30,6 +30,10 @@ const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 enum StreamEvent {
     Time(f64),
     End,
+    /// The result sink failed mid-run (e.g. a full filesystem): the stream
+    /// cannot continue, and the failure must surface instead of freezing
+    /// progress while the runner keeps computing.
+    Failed(String),
 }
 
 /// A started runner process: streams its result to a cache file, reports
@@ -43,6 +47,7 @@ pub struct ActiveSimulation {
     stderr: Mutex<Option<JoinHandle<String>>>,
     header: Mutex<Receiver<Vec<String>>>,
     times: Mutex<Receiver<StreamEvent>>,
+    error: Mutex<Option<String>>,
 }
 
 impl ActiveSimulation {
@@ -85,6 +90,7 @@ impl ActiveSimulation {
             stderr: Mutex::new(Some(stderr_handle)),
             header: Mutex::new(header_rx),
             times: Mutex::new(times_rx),
+            error: Mutex::new(None),
         })
     }
 
@@ -94,7 +100,12 @@ impl ActiveSimulation {
     pub fn take_time(&self) -> Option<f64> {
         match self.times.lock().expect("times lock").recv() {
             Ok(StreamEvent::Time(time)) => Some(time),
-            Ok(StreamEvent::End) | Err(_) => None,
+            Ok(StreamEvent::End) => None,
+            Ok(StreamEvent::Failed(message)) => {
+                *self.error.lock().expect("error lock") = Some(message);
+                None
+            }
+            Err(_) => None,
         }
     }
 
@@ -117,6 +128,12 @@ impl ActiveSimulation {
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
 
+        // A broken sink means the result file is truncated even when the
+        // runner exited cleanly: fail instead of handing out a partial file.
+        if let Some(message) = self.error.lock().expect("error lock").take() {
+            let _ = std::fs::remove_file(&self.result_file);
+            return Err(io::Error::other(message).into());
+        }
         if exit_code != 0 {
             let _ = std::fs::remove_file(&self.result_file);
             return Err(CliToolError::new(&self.tool_name, exit_code, stderr.trim()).into());
@@ -176,11 +193,12 @@ pub(crate) fn send_signal(pid: u32, signal: &str) {
 }
 
 /// Tees the runner's stdout into the result file while parsing rows; sends
-/// each row's TIME value for progress tracking. Any stream error simply ends
-/// the stream (the reference logs and ends).
-fn stream_result(
+/// each row's TIME value for progress tracking. A sink failure ends the
+/// stream with [`StreamEvent::Failed`] so the run fails honestly instead of
+/// freezing progress over a truncated result.
+fn stream_result<W: Write>(
     source: impl Read,
-    sink: File,
+    sink: W,
     header_tx: Sender<Vec<String>>,
     times_tx: Sender<StreamEvent>,
 ) {
@@ -195,6 +213,10 @@ fn stream_result(
             read_exact_tee(&mut input, &mut sink, &mut buf)?;
             names.push(String::from_utf8_lossy(&buf).into_owned());
         }
+        // The runner emits TIME as the first column: both references read the
+        // first double of every row (`rowView.getDouble(0)`, the leading
+        // `ReadDoubleBE`) — no header lookup, a name mismatch must not
+        // silently stop progress reporting.
         let _ = header_tx.send(names);
         if column_count == 0 {
             // No columns: the reference's row loop would index out of bounds
@@ -217,8 +239,20 @@ fn stream_result(
         }
         Ok(())
     })();
-    let _ = outcome;
-    let _ = times_tx.send(StreamEvent::End);
+    match &outcome {
+        Ok(()) => {
+            let _ = times_tx.send(StreamEvent::End);
+        }
+        // A source EOF is the runner finishing (or exiting without writing):
+        // benign here, the exit code decides the outcome. Only sink write
+        // failures mean the result cannot be trusted.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            let _ = times_tx.send(StreamEvent::End);
+        }
+        Err(error) => {
+            let _ = times_tx.send(StreamEvent::Failed(error.to_string()));
+        }
+    }
     let _ = sink.flush();
 }
 
@@ -281,6 +315,81 @@ mod tests {
         let result = simulation.get_result().unwrap();
         assert_eq!(result.column_names, ["TIME"]);
         assert_eq!(std::fs::read(&result.file).unwrap(), one_row_payload());
+    }
+
+    /// A sink that rejects every write (a full filesystem): the stream ends
+    /// with a failure event, not a clean end.
+    #[test]
+    fn a_failing_sink_ends_the_stream_with_a_failure() {
+        struct FailingSink;
+        impl Write for FailingSink {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "No space left on device",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // More rows than the sink buffer holds, so the stream must write
+        // through to the (failing) sink mid-run.
+        let mut bytes = vec![0u8, 1, 0, 4];
+        bytes.extend_from_slice(b"TIME");
+        for row in 0..2000 {
+            bytes.extend_from_slice(&(row as f64).to_be_bytes());
+        }
+        let (header_tx, _header_rx) = mpsc::channel();
+        let (times_tx, times_rx) = mpsc::channel();
+        let stream = thread::spawn(move || {
+            stream_result(
+                std::io::Cursor::new(bytes),
+                FailingSink,
+                header_tx,
+                times_tx,
+            )
+        });
+        stream.join().unwrap();
+
+        let mut saw_failure = false;
+        while let Ok(event) = times_rx.recv() {
+            if matches!(event, StreamEvent::Failed(message) if message.contains("No space left")) {
+                saw_failure = true;
+                break;
+            }
+        }
+        assert!(
+            saw_failure,
+            "a failing sink must end the stream with a failure event"
+        );
+    }
+
+    /// The runner's contract: TIME is the first column, so progress reads the
+    /// first double of every row and ignores the rest.
+    #[test]
+    fn reports_time_from_the_first_column() {
+        let dir = crate::test_support::temp_dir("active-stream-first-column");
+        let payload = dir.join("payload.bin");
+        let mut bytes = vec![0u8, 2];
+        bytes.extend_from_slice(&[0u8, 4]);
+        bytes.extend_from_slice(b"TIME");
+        bytes.extend_from_slice(&[0u8, 5]);
+        bytes.extend_from_slice(b"VALUE");
+        bytes.extend_from_slice(&1.25f64.to_be_bytes());
+        bytes.extend_from_slice(&9.0f64.to_be_bytes());
+        std::fs::write(&payload, bytes).unwrap();
+        let script = crate::test_support::write_script(
+            "active-stream-first-column",
+            "runner.sh",
+            &format!("cat '{}'", payload.display()),
+        );
+        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
+
+        assert_eq!(simulation.take_time(), Some(1.25));
+        assert_eq!(simulation.take_time(), None);
     }
 
     #[test]

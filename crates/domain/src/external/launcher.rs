@@ -108,6 +108,38 @@ pub fn work_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Deletes work-dir entries older than the cutoff and returns how many went.
+/// The work dir holds per-run artifacts (compiled class files, streamed
+/// results) that no UI can reach once a session ends; left alone they grow by
+/// hundreds of megabytes per session and fill a tmpfs `/tmp`, which breaks
+/// every later run with a mid-stream write failure.
+pub fn prune_work_dir(older_than: Duration) -> usize {
+    let Ok(dir) = work_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|now| now.as_secs().saturating_sub(older_than.as_secs()))
+        .unwrap_or_default();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|when| when.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|age| age.as_secs() < cutoff);
+        // Directories are never removed: remove_file fails on them.
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// A process-unique artifact suffix: the nanosecond clock plus a per-process
 /// counter. The reference uses UUIDs; uniqueness is all that matters here.
 pub fn unique_id() -> String {
