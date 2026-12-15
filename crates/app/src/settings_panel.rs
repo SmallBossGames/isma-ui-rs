@@ -1,11 +1,14 @@
 //! The settings panel: three collapsible sections over the simulation
-//! parameters. Matches the reference's post-cleanup panel — Cauchy Initials,
-//! Integration (Method, Accurate, Accuracy, Stable) and Event Detection
-//! (In use, Gamma, Low border) — with the reference's enable gates.
+//! parameters. Matches the reference's post-cleanup panel — Cauchy initials,
+//! Integration (Method, Accurate, Accuracy, Stable) and Event detection
+//! (In use, Gamma, Low border) — with the reference's enable gates. Unparseable
+//! numeric values are marked at the input's trailing lane instead of being
+//! silently ignored.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    IndexPath,
-    button::Button,
+    ActiveTheme, Icon, IndexPath,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
     collapsible::Collapsible,
     h_flex,
@@ -14,9 +17,10 @@ use gpui_kit::component::{
     scroll::ScrollableElement,
     searchable_list::SearchableVec,
     select::{Select, SelectState},
+    theme::ColorTokens,
     v_flex,
 };
-use gpui_kit::{App, Context, Div, Entity, IntoElement, Window, div, prelude::*};
+use gpui_kit::{App, Context, Div, Entity, IntoElement, Window, div, percentage, prelude::*};
 use isma_domain::simulation_parameters::SimulationParameters;
 
 use crate::state::AppState;
@@ -135,13 +139,17 @@ impl SettingsPanel {
         ];
         for (field, apply) in fields {
             let state = self.state.clone();
+            // The observer must never touch this panel: it fires while a
+            // field entity updates, and those updates can happen inside a
+            // panel update (refresh_gates disabling a gated input), which
+            // would re-enter the panel's update lock. Invalid state is
+            // therefore derived at render time instead of stored here.
             let subscription = cx.observe(&field.clone(), move |_, _event, cx| {
                 let value = field.read_with(cx, |field, _| field.value());
                 let Ok(parsed) = value.parse::<f64>() else {
                     return;
                 };
                 state.update(cx, |state, _| apply(&mut state.parameters, parsed));
-                cx.notify();
             });
             self.observers.push(subscription);
         }
@@ -184,19 +192,30 @@ impl Render for SettingsPanel {
         let parameters = self.state.read(cx).parameters.clone();
         let state = self.state.clone();
         let panel = cx.entity().downgrade();
+        let invalid = self.invalid_fields(cx);
+        let colors = cx.theme().semantic_tokens().colors;
         v_flex()
             .size_full()
             .overflow_y_scrollbar()
-            .child(self.section(cx, 0, "Cauchy Initials", |this| {
+            .child(self.section(cx, 0, "Cauchy initials", |this| {
                 v_flex()
-                    .gap_1()
-                    .child(parameter_row("Start", this.number(&this.fields.start)))
-                    .child(parameter_row("End", this.number(&this.fields.end)))
-                    .child(parameter_row("Step", this.number(&this.fields.step)))
+                    .gap_2()
+                    .child(parameter_row(
+                        "Start",
+                        this.number(&this.fields.start, invalid[0], colors),
+                    ))
+                    .child(parameter_row(
+                        "End",
+                        this.number(&this.fields.end, invalid[1], colors),
+                    ))
+                    .child(parameter_row(
+                        "Step",
+                        this.number(&this.fields.step, invalid[2], colors),
+                    ))
             }))
             .child(self.section(cx, 1, "Integration", |this| {
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(parameter_row("Method", Select::new(&this.methods).flex_1()))
                     .child(checkbox_row(
                         "Accurate",
@@ -207,7 +226,7 @@ impl Render for SettingsPanel {
                     ))
                     .child(parameter_row(
                         "Accuracy",
-                        NumberInput::new(&this.fields.accuracy).flex_1(),
+                        this.number(&this.fields.accuracy, invalid[3], colors),
                     ))
                     .child(checkbox_row(
                         "Stable",
@@ -217,9 +236,9 @@ impl Render for SettingsPanel {
                         |p, value| p.integration_method_parameters.is_stable_in_use = value,
                     ))
             }))
-            .child(self.section(cx, 2, "Event Detection", |this| {
+            .child(self.section(cx, 2, "Event detection", |this| {
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(checkbox_row(
                         "In use",
                         parameters
@@ -231,11 +250,11 @@ impl Render for SettingsPanel {
                     ))
                     .child(parameter_row(
                         "Gamma",
-                        NumberInput::new(&this.fields.gamma).flex_1(),
+                        this.number(&this.fields.gamma, invalid[4], colors),
                     ))
                     .child(parameter_row(
                         "Low border",
-                        NumberInput::new(&this.fields.low_border).flex_1(),
+                        this.number(&this.fields.low_border, invalid[5], colors),
                     ))
             }))
             .into_any_element()
@@ -243,16 +262,56 @@ impl Render for SettingsPanel {
 }
 
 impl SettingsPanel {
-    fn number(&self, field: &Entity<InputState>) -> impl IntoElement {
-        NumberInput::new(field).flex_1()
+    /// Which numeric fields currently hold text that does not parse, in
+    /// field order. Derived per render: storing it would require the field
+    /// observers to update this panel, and they fire inside field updates
+    /// that a panel update can trigger (refresh_gates), re-entering the
+    /// panel's update lock.
+    fn invalid_fields(&self, cx: &App) -> [bool; 6] {
+        [
+            &self.fields.start,
+            &self.fields.end,
+            &self.fields.step,
+            &self.fields.accuracy,
+            &self.fields.gamma,
+            &self.fields.low_border,
+        ]
+        .map(|field| field.read_with(cx, |field, _| field.value().parse::<f64>().is_err()))
     }
 
+    /// A numeric input; an unparseable text is marked with a trailing alert
+    /// icon instead of restyling the input's own border, which owns the focus
+    /// ring.
+    fn number(
+        &self,
+        field: &Entity<InputState>,
+        invalid: bool,
+        colors: ColorTokens,
+    ) -> impl IntoElement {
+        let input = NumberInput::new(field).flex_1();
+        if invalid {
+            return input
+                .suffix(
+                    div()
+                        .text_color(colors.destructive)
+                        .child(IconName::CircleAlert),
+                )
+                .into_any_element();
+        }
+        input.into_any_element()
+    }
+
+    /// One collapsible section: a ghost trigger row carrying the title and a
+    /// chevron that rotates with the open state, then the body. Built on
+    /// `Collapsible` rather than `Accordion` because the latter reserves its
+    /// content height through a spring-reveal placeholder that measured far
+    /// taller than its child, leaving empty bands between sections.
     fn section(
-        &mut self,
+        &self,
         cx: &mut Context<Self>,
         index: usize,
         title: &str,
-        body: impl FnOnce(&mut SettingsPanel) -> Div,
+        body: impl FnOnce(&Self) -> Div,
     ) -> impl IntoElement {
         let open = self.open_sections[index];
         let panel = cx.entity();
@@ -260,18 +319,30 @@ impl SettingsPanel {
             .open(open)
             .child(
                 Button::new(format!("settings-section-{index}"))
-                    .label(title.to_string())
-                    .outline()
-                    .compact()
+                    .ghost()
+                    .w_full()
+                    .px_3()
+                    .py_2()
                     .aria_expanded(open)
                     .on_click(move |_, _, cx| {
                         panel.update(cx, |panel, cx| {
                             panel.open_sections[index] = !panel.open_sections[index];
                             cx.notify();
                         });
-                    }),
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(Label::new(title.to_string()))
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .rotate(percentage(if open { 0.5 } else { 0. })),
+                            ),
+                    ),
             )
-            .content(div().px_2().pb_2().child(body(self)))
+            .content(div().px_3().pb_3().child(body(self)))
     }
 }
 
@@ -279,7 +350,7 @@ fn parameter_row(label: &str, control: impl IntoElement) -> impl IntoElement {
     h_flex()
         .items_center()
         .gap_2()
-        .child(Label::new(label.to_string()).w_24())
+        .child(Label::new(label.to_string()).w_20())
         .child(control)
         .into_any_element()
 }
@@ -312,6 +383,74 @@ mod tests {
 
     use super::*;
     use crate::state::AppState;
+    use gpui_kit::px;
+    use gpui_kit::test::TestWindowExt;
+
+    /// The checkbox handler refreshes the gates inside a panel update; the
+    /// field observers that fire (set_disabled notifies on change) must not
+    /// update the panel again, or the update lease is re-entered and panics.
+    #[gpui_kit::test]
+    fn refreshing_gates_from_a_panel_update_does_not_reenter(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+        let state_for_view = state.clone();
+        let (panel, _context) =
+            cx.add_window_view(move |window, cx| SettingsPanel::new(state_for_view, window, cx));
+        // Flip the gate so the refresh actually changes a disabled input.
+        state.update(cx, |state, _| {
+            state
+                .parameters
+                .integration_method_parameters
+                .is_accuracy_in_use = true;
+        });
+        panel.update(cx, |panel, cx| {
+            panel.refresh_gates(cx);
+            cx.notify();
+        });
+        let disabled = panel.read_with(cx, |panel, cx| {
+            panel
+                .fields
+                .accuracy
+                .read_with(cx, |field, _| field.presentation().is_disabled())
+        });
+        assert!(!disabled, "the gate opened, the input must be enabled");
+    }
+
+    /// Sections must sit flush: everything between two trigger rows is the
+    /// first section's content block, and a reserved reveal placeholder (the
+    /// old accordion's failure mode) would add far more.
+    #[gpui_kit::test]
+    fn sections_have_no_empty_band_between_them(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+        let handle = cx.add_window(move |window, cx| SettingsPanel::new(state, window, cx));
+        let block = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let first = window.find("settings-section-0").bounds();
+                let second = window.find("settings-section-1").bounds();
+                // Everything the first trigger row leaves behind: its
+                // section's content block, nothing else.
+                second.origin.y - (first.origin.y + first.size.height)
+            })
+            .unwrap();
+        // Three 32px rows, two 8px gaps and the 12px content inset, plus a
+        // pixel of slack. A reserved reveal placeholder (the old accordion's
+        // failure mode) would add far more.
+        assert!(
+            block <= px(140.0),
+            "empty band inside the first section: {}px",
+            block.as_f32()
+        );
+    }
 
     #[gpui_kit::test]
     fn settings_panel_renders_a_frame(cx: &mut TestAppContext) {

@@ -139,9 +139,20 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(methods: Vec<String>, local_config: crate::config::LocalConfig) -> Self {
+        let mut parameters = SimulationParameters::default();
+        // The references start on the first method the runner offers; an
+        // empty selection would leave the settings select on its placeholder.
+        if parameters
+            .integration_method_parameters
+            .selected_method
+            .is_empty()
+            && let Some(first) = methods.first()
+        {
+            parameters.integration_method_parameters.selected_method = first.clone();
+        }
         Self {
             methods,
-            parameters: SimulationParameters::default(),
+            parameters,
             local_config,
             ..Default::default()
         }
