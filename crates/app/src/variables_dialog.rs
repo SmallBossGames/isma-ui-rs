@@ -17,7 +17,9 @@ use gpui_kit::component::{
     select::{Select, SelectState},
     v_flex,
 };
-use gpui_kit::{App, FontWeight, IntoElement, ParentElement, WeakEntity, Window, prelude::*, px};
+use gpui_kit::{
+    App, Entity, FontWeight, IntoElement, ParentElement, Pixels, WeakEntity, Window, prelude::*, px,
+};
 
 use crate::shell::ShellView;
 
@@ -94,79 +96,78 @@ pub fn open(
         .iter()
         .position(|column| column == DEFAULT_X_AXIS)
         .unwrap_or_default();
-    let x_state = cx.new(|cx| {
-        SelectState::new(
-            columns,
-            Some(gpui_kit::component::IndexPath::new(default_row)),
-            window,
-            cx,
-        )
-    });
-
-    let selection_for_dialog = selection.clone();
-    let x_state_for_dialog = x_state.clone();
-    let selection_for_ok = selection.clone();
-    let x_state_for_ok = x_state.clone();
-    let shell_for_ok = shell.clone();
-    let file_for_ok = file.clone();
+    let x_state =
+        cx.new(|cx| SelectState::new(columns, Some(IndexPath::new(default_row)), window, cx));
+    let handles = DialogHandles {
+        selection: selection.clone(),
+        x_state: x_state.clone(),
+        shell: shell.clone(),
+        file: file.clone(),
+    };
     window.open_alert_dialog(cx, move |alert, _, _| {
         alert
             .confirm()
             .title("Select Variables for Chart")
-            .width(px(420.0))
-            .content(move |content, _window, cx| {
-                let selection = selection_for_dialog.clone();
-                let x_state = x_state_for_dialog.clone();
-                let rows: Vec<_> = selection
-                    .read(cx)
-                    .columns()
-                    .iter()
-                    .map(|column| {
-                        let selected = selection.read(cx).y_axes().contains(column);
-                        let selection = selection.clone();
-                        let column = column.clone();
-                        Checkbox::new(column.clone())
-                            .label(column.clone())
-                            .checked(selected)
-                            .on_click(move |checked, window, cx| {
-                                selection.update(cx, |state, _| state.toggle(&column, *checked));
-                                window.refresh();
-                            })
-                            .into_any_element()
-                    })
-                    .collect();
-                let select_all = selection.clone();
-                let unselect_all = selection.clone();
-                content
-                    .child(Label::new("X-Axis:").font_weight(FontWeight::SEMIBOLD))
-                    .child(Select::new(&x_state))
-                    .child(Label::new("Y-Axis (multi-select):").font_weight(FontWeight::SEMIBOLD))
-                    .child(
-                        v_flex()
-                            .max_h(px(220.0))
-                            .overflow_y_scrollbar()
-                            .children(rows),
-                    )
-                    .child(
-                        v_flex().gap_2().child(
-                            h_flex().justify_end().gap_2().children([
-                                Button::new("select-all-variables")
-                                    .label("Select All")
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        select_all.update(cx, |state, _| state.select_all());
-                                        window.refresh();
-                                    }),
-                                Button::new("unselect-all-variables")
-                                    .label("Unselect All")
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        unselect_all.update(cx, |state, _| state.clear_all());
-                                        window.refresh();
-                                    }),
-                            ]),
-                        ),
-                    )
+            .width(DIALOG_WIDTH)
+            .content({
+                let DialogHandles {
+                    selection, x_state, ..
+                } = handles.clone();
+                move |content, _window, cx| {
+                    let rows: Vec<_> = selection
+                        .read(cx)
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            let selected = selection.read(cx).y_axes().contains(column);
+                            let selection = selection.clone();
+                            let column = column.clone();
+                            Checkbox::new(column.clone())
+                                .label(column.clone())
+                                .checked(selected)
+                                .on_click(move |checked, window, cx| {
+                                    selection
+                                        .update(cx, |state, _| state.toggle(&column, *checked));
+                                    window.refresh();
+                                })
+                                .into_any_element()
+                        })
+                        .collect();
+                    let select_all = selection.clone();
+                    let unselect_all = selection.clone();
+                    content
+                        .child(Label::new("X-Axis:").font_weight(FontWeight::SEMIBOLD))
+                        .child(Select::new(&x_state))
+                        .child(
+                            Label::new("Y-Axis (multi-select):").font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            v_flex()
+                                .max_h(Y_LIST_MAX_HEIGHT)
+                                .overflow_y_scrollbar()
+                                .children(rows),
+                        )
+                        .child(
+                            v_flex().gap_2().child(
+                                h_flex().justify_end().gap_2().children([
+                                    Button::new("select-all-variables")
+                                        .label("Select All")
+                                        .outline()
+                                        .on_click(move |_, window, cx| {
+                                            select_all.update(cx, |state, _| state.select_all());
+                                            window.refresh();
+                                        }),
+                                    Button::new("unselect-all-variables")
+                                        .label("Unselect All")
+                                        .outline()
+                                        .on_click(move |_, window, cx| {
+                                            unselect_all.update(cx, |state, _| state.clear_all());
+                                            window.refresh();
+                                        }),
+                                ]),
+                            ),
+                        )
+                }
             })
             .footer({
                 let DialogHandles {
@@ -249,7 +250,7 @@ mod tests {
             })
         });
         let (handle, _root) = opening.await.expect("window opens in tests");
-        let columns = vec!["TIME".to_string(), "x".to_string(), "y".to_string()];
+        let columns = vec![DEFAULT_X_AXIS.to_string(), "x".to_string(), "y".to_string()];
         let probe_handle = handle;
         handle
             .update(cx, |_root, window, cx| {

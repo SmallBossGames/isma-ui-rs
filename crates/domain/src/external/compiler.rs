@@ -9,8 +9,8 @@
 use std::{io::Write, process::Stdio};
 
 use crate::external::dtos::{CompilationError, CompilationOutcome};
-use crate::external::launcher::CliLauncher;
-use crate::external::{CliToolError, ToolError};
+use crate::external::errors::{CliToolError, ToolError};
+use crate::external::launcher::{CliLauncher, capture_pipe};
 
 const TOOL_NAME: &str = "lisma-compiler-cli";
 
@@ -65,17 +65,9 @@ impl LismaCompilerCli {
 
         // Drain stdout and stderr on threads before writing stdin so a chatty
         // tool cannot deadlock the pipes (mirrors the reference's futures).
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let stdout_handle = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let stderr_handle = thread::spawn(move || {
-            // Lossy, as the reference's `decodeToString()`.
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
+        let stdout_handle = capture_pipe(child.stdout.take().expect("piped stdout"), |bytes| bytes);
+        // Lossy, as the reference's `decodeToString()`.
+        let stderr_handle = capture_pipe(child.stderr.take().expect("piped stderr"), |bytes| {
             String::from_utf8_lossy(&bytes).into_owned()
         });
 

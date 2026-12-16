@@ -17,8 +17,8 @@ use std::{
 };
 
 use crate::external::dtos::CachedSimulationResult;
-use crate::external::launcher::{CliLauncher, unique_id, work_dir};
-use crate::external::{CliToolError, ToolError};
+use crate::external::errors::{CliToolError, ToolError};
+use crate::external::launcher::{CliLauncher, capture_pipe, terminate_child, unique_id, work_dir};
 
 /// Buffer sizes mirroring the reference: bulk row reads plus a buffered sink
 /// keep the pipe drained at full speed.
@@ -65,9 +65,7 @@ impl ActiveSimulation {
 
         let stdout = child.stdout.take().expect("piped stdout");
         // Lossy, as the reference's `decodeToString()`.
-        let stderr_handle = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
+        let stderr_handle = capture_pipe(child.stderr.take().expect("piped stderr"), |bytes| {
             String::from_utf8_lossy(&bytes).into_owned()
         });
 

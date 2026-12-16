@@ -2,10 +2,7 @@
 //! error list and task tracking. One owner for the shell's views; commands
 //! mutate it through [`AppState`].
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::{App, AppContext, Entity};
 use isma_domain::{
@@ -63,7 +60,6 @@ impl Project {
             canvas: None,
         }
     }
-
 }
 
 /// One tracked simulation task: the reference's tasks popover entries.
@@ -235,5 +231,4 @@ impl AppState {
             false => Some(index.min(self.projects.len() - 1)),
         };
     }
-
 }
