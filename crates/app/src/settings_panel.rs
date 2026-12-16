@@ -20,10 +20,16 @@ use gpui_kit::component::{
     theme::ColorTokens,
     v_flex,
 };
-use gpui_kit::{App, Context, Div, Entity, IntoElement, Window, div, percentage, prelude::*};
+use gpui_kit::{
+    App, Context, Div, Entity, IntoElement, Subscription, WeakEntity, Window, div, percentage,
+    prelude::*,
+};
 use isma_domain::simulation_parameters::SimulationParameters;
 
 use crate::state::AppState;
+
+/// Applies one parsed field value to the shared parameters.
+type Apply = fn(&mut SimulationParameters, f64);
 
 /// The six numeric fields, one per editable parameter.
 struct Fields {
@@ -41,7 +47,7 @@ pub struct SettingsPanel {
     fields: Fields,
     open_sections: [bool; 3],
     /// Input observers stay registered while the panel lives.
-    observers: Vec<gpui_kit::Subscription>,
+    observers: Vec<Subscription>,
 }
 
 impl SettingsPanel {
@@ -55,32 +61,26 @@ impl SettingsPanel {
                 .map(IndexPath::new);
             cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx))
         };
+        let parameters = state.read(cx).parameters.clone();
+        let fields = Fields {
+            start: make_field(window, cx, parameters.cauchy_initials.start_time),
+            end: make_field(window, cx, parameters.cauchy_initials.end_time),
+            step: make_field(window, cx, parameters.cauchy_initials.initial_step),
+            accuracy: make_field(
+                window,
+                cx,
+                parameters.integration_method_parameters.accuracy,
+            ),
+            gamma: make_field(window, cx, parameters.event_detection_parameters.gamma),
+            low_border: make_field(window, cx, parameters.event_detection_parameters.low_border),
+        };
         let mut panel = Self {
             state: state.clone(),
             methods,
-            fields: Fields {
-                start: cx.new(|cx| InputState::new(window, cx)),
-                end: cx.new(|cx| InputState::new(window, cx)),
-                step: cx.new(|cx| InputState::new(window, cx)),
-                accuracy: cx.new(|cx| InputState::new(window, cx)),
-                gamma: cx.new(|cx| InputState::new(window, cx)),
-                low_border: cx.new(|cx| InputState::new(window, cx)),
-            },
+            fields,
             open_sections: [true; 3],
             observers: Vec::new(),
         };
-        let parameters = state.read(cx).parameters.clone();
-        panel.fields.start = make_field(window, cx, parameters.cauchy_initials.start_time);
-        panel.fields.end = make_field(window, cx, parameters.cauchy_initials.end_time);
-        panel.fields.step = make_field(window, cx, parameters.cauchy_initials.initial_step);
-        panel.fields.accuracy = make_field(
-            window,
-            cx,
-            parameters.integration_method_parameters.accuracy,
-        );
-        panel.fields.gamma = make_field(window, cx, parameters.event_detection_parameters.gamma);
-        panel.fields.low_border =
-            make_field(window, cx, parameters.event_detection_parameters.low_border);
         panel.observe_fields(cx);
         panel.refresh_gates(cx);
         panel
@@ -156,12 +156,8 @@ impl SettingsPanel {
     }
 }
 
-/// Applies one parsed field value to the shared parameters.
-type Apply = fn(&mut SimulationParameters, f64);
-
-/// A fresh input state holding `value`. Inputs carry their own editing
-/// state, so external changes rebuild them; the reference loads settings
-/// once per session, so this is rare.
+/// A fresh input state holding `value`. Fields are created once and mutated
+/// in place by the input observers; nothing rebuilds them.
 fn make_field(
     window: &mut Window,
     cx: &mut Context<SettingsPanel>,
@@ -359,7 +355,7 @@ fn checkbox_row(
     label: &str,
     checked: bool,
     state: Entity<AppState>,
-    panel: gpui_kit::WeakEntity<SettingsPanel>,
+    panel: WeakEntity<SettingsPanel>,
     write: fn(&mut SimulationParameters, bool),
 ) -> impl IntoElement {
     parameter_row(

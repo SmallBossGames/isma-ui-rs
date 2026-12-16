@@ -64,33 +64,12 @@ impl Project {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn is_text(&self) -> bool {
-        matches!(self.body, ProjectBody::Text(_))
-    }
-
-    #[allow(dead_code)]
-    pub fn text(&self) -> Option<&str> {
-        match &self.body {
-            ProjectBody::Text(text) => Some(text),
-            ProjectBody::Blueprint(_) => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_text(&mut self, text: &str) {
-        if let ProjectBody::Text(slot) = &mut self.body {
-            *slot = text.to_string();
-        }
-    }
 }
 
 /// One tracked simulation task: the reference's tasks popover entries.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct Task {
     pub id: usize,
-    pub name: String,
     pub progress: f32,
     /// Runner simulation id, set once the run starts; `None` while compiling.
     pub simulation_id: Option<u64>,
@@ -99,7 +78,6 @@ pub struct Task {
     pub details_open: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub enum TaskStatus {
     InProgress,
@@ -258,10 +236,4 @@ impl AppState {
         };
     }
 
-    #[allow(dead_code)]
-    pub fn index_of_path(&self, path: &Path) -> Option<usize> {
-        self.projects
-            .iter()
-            .position(|project| project.path.as_deref() == Some(path))
-    }
 }

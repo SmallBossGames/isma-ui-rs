@@ -1,5 +1,7 @@
-//! Application preferences: the `preferences.json` document in the working
-//! directory (Kotlin `PreferencesProvider` and its models).
+//! Application preferences: the `preferences.json` document (Kotlin
+//! `PreferencesProvider` and its models). The app stores it in its XDG user
+//! config directory (`~/.config/isma-ui-rs/`, see the app's `config.rs`);
+//! the domain owns only the document's shape and its load/save.
 
 use std::path::Path;
 
@@ -29,6 +31,9 @@ pub struct DefaultFilesPreferences {
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
     pub window_preferences: WindowPreferences,
+    /// The JSON key is pinned explicitly so the wire shape cannot drift
+    /// with struct-level renames; the round-trip test pins it.
+    #[serde(rename = "defaultFilesPreferencesModel")]
     pub default_files_preferences_model: DefaultFilesPreferences,
 }
 
@@ -42,7 +47,10 @@ impl Preferences {
             .unwrap_or_default()
     }
 
-    /// Writes the compact JSON document (Kotlin `store`).
+    /// Writes the compact JSON document (Kotlin `store`). The `expect` is
+    /// infallible by construction: every field is a JSON-representable
+    /// value (finite window geometry, booleans, strings), so serialization
+    /// cannot fail.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         std::fs::write(
             path,

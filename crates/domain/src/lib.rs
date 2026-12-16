@@ -1,6 +1,6 @@
 //! ISMA domain: project model, language model, simulation results and the
-//! data contracts for external tools (compiler CLI, simulation runner, LSP,
-//! GrIn). Pure core — no UI dependencies.
+//! data contracts for external tools (compiler CLI, simulation runner, LSP;
+//! GrIn appears only as tool-path constants). Pure core — no UI dependencies.
 //!
 //! Ported from the reference apps (`isma-ui-javafx` modules `domain`,
 //! `external-services`, and `isma-jvm-lib/exchange-format`).

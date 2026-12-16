@@ -26,8 +26,8 @@ gpui_kit::actions!(
     ]
 );
 
-/// Registers the key bindings and the component key contexts. Bindings must
-/// exist before `set_menus`, which bakes shortcuts into the menu items.
+/// Registers the key bindings. Bindings must exist before `set_menus`,
+/// which bakes shortcuts into the menu items.
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-n", NewText, None),

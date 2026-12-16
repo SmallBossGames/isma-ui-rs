@@ -3,15 +3,17 @@
 //!
 //! The reference resolves each tool path from an environment variable or a
 //! JVM system property; this port resolves from the environment variable
-//! only (the bundle's `run-ui.sh` sets all four variables).
+//! only. The environment-versus-file precedence (`./isma.local.toml` and the
+//! README's config layers) is the app's: see `crates/app/src/config.rs`.
 
 use std::{
     fmt,
+    io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Linux `ETXTBSY`: exec of a freshly written file can report "Text file
@@ -30,6 +32,57 @@ pub fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// The grace period before hard-killing an unresponsive child, mirroring
+/// the reference's `CliProcess` two-second grace.
+pub(crate) const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Best-effort signal delivery via the `kill` utility, as the reference does.
+fn send_signal(pid: u32, signal: &str) {
+    let _ = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Terminates a child process: SIGTERM, a poll for the grace period, then a
+/// hard kill as a fallback (Kotlin `CliProcess.terminate`). The reference's
+/// hard kill is native (`destroyForcibly`); the `kill` utility is
+/// best-effort only, so fall back to the native kill — a failed signal must
+/// never strand the child.
+pub(crate) fn terminate_child(child: &mut Child, pid: u32) {
+    send_signal(pid, "TERM");
+    let deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Drains a child pipe on a background thread so a chatty tool cannot
+/// deadlock the parent, decoding the captured bytes with `decode`. The
+/// handle yields the decoded value, or the type's default if the thread
+/// panicked.
+pub(crate) fn capture_pipe<R, T>(
+    mut reader: R,
+    decode: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+) -> JoinHandle<T>
+where
+    R: Read + Send + 'static,
+    T: Send + 'static + Default,
+{
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        decode(buf)
+    })
+}
+
 /// Environment variable for each config key: `ISMA_` plus the key uppercased
 /// (`compiler` -> `ISMA_COMPILER`). The variable always wins over the file.
 pub const COMPILER_ENV: &str = "ISMA_COMPILER";
@@ -37,10 +90,9 @@ pub const RUNNER_ENV: &str = "ISMA_RUNNER";
 pub const GRIN_ENV: &str = "ISMA_GRIN";
 pub const LSP_ENV: &str = "ISMA_LSP";
 
-/// A configured external CLI tool: a resolved path plus its identity.
+/// A configured external CLI tool: a resolved path.
 #[derive(Debug, Clone)]
 pub struct CliLauncher {
-    tool_name: String,
     path: PathBuf,
 }
 
@@ -75,15 +127,8 @@ impl std::error::Error for ToolConfigError {}
 
 impl CliLauncher {
     /// Builds a launcher with an explicit path, e.g. from resolved config.
-    pub fn with_path(tool_name: &str, path: impl Into<PathBuf>) -> Self {
-        Self {
-            tool_name: tool_name.to_string(),
-            path: path.into(),
-        }
-    }
-
-    pub fn tool_name(&self) -> &str {
-        &self.tool_name
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 
     pub fn path(&self) -> &Path {

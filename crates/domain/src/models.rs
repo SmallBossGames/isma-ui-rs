@@ -8,21 +8,6 @@ pub struct SimulationProgress {
     pub current_time: f64,
 }
 
-/// Wall-clock metrics of one simulation run (Kotlin `MetricData`; the
-/// reference stores milliseconds as `Long`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MetricData {
-    pub start_time: i64,
-    pub end_time: i64,
-}
-
-impl MetricData {
-    /// Elapsed simulation time.
-    pub fn simulation_time(&self) -> i64 {
-        self.end_time - self.start_time
-    }
-}
-
 /// One row of the error list (Kotlin `ErrorInfo`): the diagnostic position
 /// plus the blueprint fragment the offending line belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +16,6 @@ pub struct ErrorInfo {
     pub position: i32,
     pub fragment_name: String,
     pub message: String,
-}
-
-/// Column header metadata of an ISMA binary result file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SimulationMetadata {
-    pub column_names: Vec<String>,
 }
 
 /// One integration step's result row (Kotlin `SimulationPoint`).

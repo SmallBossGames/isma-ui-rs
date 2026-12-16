@@ -2,6 +2,9 @@
 //! canvas positions, transitions drawn as arrows, states draggable to new
 //! positions. Double-clicking a state (or a loop arrow) opens a text editor
 //! tab bound to its body, like the reference `IsmaBlueprintEditor`.
+//!
+//! Vocabulary: a *box* is the visual (the painted state rectangle), a
+//! *state* the model entity.
 
 use gpui_kit::component::{
     ActiveTheme, Theme,
@@ -13,9 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Render, Size, Subscription, TestSupportExt, WeakEntity, base::ElementExt, div, prelude::*, px,
-    size,
+    Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, Size, Subscription, TestSupportExt, WeakEntity, base::ElementExt, div,
+    prelude::*, px, size,
 };
 use isma_domain::blueprint::{
     BlueprintLoopTransaction, BlueprintModel, BlueprintState, BlueprintTransaction,
@@ -54,8 +57,58 @@ const ARROW_LINE_OFFSET: f64 = 10.0;
 const ARROW_LABEL_X_OFFSET: f64 = 75.0;
 const ARROW_LABEL_Y_OFFSET: f64 = 50.0;
 
+/// Hit radius around a drawn transition line.
+const TRANSITION_HIT_RADIUS: f64 = 8.0;
+/// Width of every painted line: transition edges and loop arcs.
+const LINE_WIDTH: Pixels = px(1.5);
+/// Arrowhead length and half-width.
+const ARROW_HEAD_LENGTH: f64 = 10.0;
+const ARROW_HEAD_HALF_WIDTH: f64 = 4.5;
+/// Pointer travel past this distance mid-drag marks it a drag, not a click.
+const DRAG_SLOP: f64 = 4.0;
+/// Smallest canvas size; it grows with the state positions.
+const MIN_CANVAS_WIDTH: f32 = 800.0;
+const MIN_CANVAS_HEIGHT: f32 = 600.0;
+/// Transition editor popover: width, drop below the line midpoint, padding,
+/// and corner radius.
+const TRANSITION_EDITOR_WIDTH: f32 = 300.0;
+const TRANSITION_EDITOR_DROP: f32 = 10.0;
+const TRANSITION_EDITOR_PADDING: Pixels = px(10.0);
+const TRANSITION_EDITOR_RADIUS: Pixels = px(5.0);
+/// Transition label shift from its anchor.
+const LABEL_X_SHIFT: f64 = -20.0;
+const LABEL_Y_SHIFT: f64 = -10.0;
+/// Where a newly added state spawns.
+const NEW_STATE_X: f64 = 10.0;
+const NEW_STATE_Y: f64 = 200.0;
+
 /// One painted transition edge: trimmed endpoints plus the selected flag.
-type EdgeDraw = ((f64, f64), (f64, f64), bool);
+struct TransitionEdge {
+    from: (f64, f64),
+    to: (f64, f64),
+    selected: bool,
+}
+
+/// Loop-arc shape: the arc leaves the top-edge centre of the box, bulges
+/// right and up by `LOOP_ARC_RISE`, and ends `LOOP_ARC_END_DX` to the right.
+/// Painting and hit testing share one [`LoopArc`], so the hit region covers
+/// the drawn arc.
+const LOOP_ARC_CP1_DX: f64 = 60.0;
+const LOOP_ARC_CP2_DX: f64 = 40.0;
+const LOOP_ARC_RISE: f64 = 60.0;
+const LOOP_ARC_END_DX: f64 = 90.0;
+/// Hit radius around the arc's sampled curve.
+const LOOP_ARC_HIT_RADIUS: f64 = 45.0;
+/// Segments the arc is sampled into for the hit test.
+const LOOP_ARC_HIT_SAMPLES: usize = 12;
+
+/// One painted loop arc: the cubic bezier leaving the box's top edge.
+struct LoopArc {
+    start: (f64, f64),
+    cp1: (f64, f64),
+    cp2: (f64, f64),
+    end: (f64, f64),
+}
 
 /// Body editor opened by a double click, bound to its target's text.
 #[derive(Debug, Clone)]
@@ -87,21 +140,19 @@ pub struct BlueprintCanvasView {
     /// Name the state being inline-renamed currently carries.
     renaming: Option<String>,
     rename_input: Option<Entity<InputState>>,
-    /// Open arrow editor: transaction index with its alias/predicate inputs.
-    arrow_editor: Option<(usize, Entity<InputState>, Entity<InputState>)>,
+    /// Open transition editor: transaction index with its alias/predicate inputs.
+    transition_editor: Option<(usize, Entity<InputState>, Entity<InputState>)>,
     /// Input observers stay registered while the view lives.
     observers: Vec<Subscription>,
-    /// Observers of the open arrow editor; dropped when it closes so stale
+    /// Observers of the open transition editor; dropped when it closes so stale
     /// ones cannot write into a different transaction.
-    arrow_editor_subs: Vec<Subscription>,
+    transition_editor_subs: Vec<Subscription>,
     /// Observer of the inline rename input, replaced on every rename.
     rename_sub: Option<Subscription>,
     /// Set when a rename input just appeared; the next render focuses it.
     rename_focus_pending: bool,
     /// State whose single click is waiting out the disambiguation delay.
     pending_single: Option<(String, Entity<InputState>)>,
-    /// Click count of the last mouse-down, for double-click routing.
-    last_click_count: usize,
     /// Inner editor tabs (reference `openEditorTab`); `active_tab == 0` is
     /// the diagram itself.
     editor_tabs: Vec<CanvasEditorTab>,
@@ -122,12 +173,11 @@ impl BlueprintCanvasView {
             renaming: None,
             rename_input: None,
             rename_focus_pending: false,
-            arrow_editor: None,
+            transition_editor: None,
             observers: Vec::new(),
-            arrow_editor_subs: Vec::new(),
+            transition_editor_subs: Vec::new(),
             rename_sub: None,
             pending_single: None,
-            last_click_count: 1,
             editor_tabs: Vec::new(),
             active_tab: 0,
         }
@@ -158,22 +208,18 @@ impl BlueprintCanvasView {
         self.mode = CanvasMode::Idle;
         let name = self.next_default_name();
         self.model.states.push(BlueprintState {
-            canvas_position_x: 10.0,
-            canvas_position_y: 200.0,
+            canvas_position_x: NEW_STATE_X,
+            canvas_position_y: NEW_STATE_Y,
             name,
             text: String::new(),
         });
         cx.notify();
     }
 
+    /// Toggles a mode on; clicking the active mode's button again returns to
+    /// idle, which re-arms the transition builder with an empty selection.
     fn toggle_mode(&mut self, next: CanvasMode, cx: &mut Context<Self>) {
-        let active = match (&self.mode, &next) {
-            (CanvasMode::Idle, _) => false,
-            (CanvasMode::AddTransition(_), CanvasMode::AddTransition(_)) => true,
-            (current, candidate) => {
-                std::mem::discriminant(current) == std::mem::discriminant(candidate)
-            }
-        };
+        let active = std::mem::discriminant(&self.mode) == std::mem::discriminant(&next);
         self.mode = if active { CanvasMode::Idle } else { next };
         cx.notify();
     }
@@ -255,8 +301,8 @@ impl BlueprintCanvasView {
         self.model
             .loop_transactions
             .retain(|loop_tx| loop_tx.state_name != name);
-        self.arrow_editor = None;
-        self.arrow_editor_subs.clear();
+        self.transition_editor = None;
+        self.transition_editor_subs.clear();
     }
 
     /// Renames a user state and cascades the new name into every reference,
@@ -313,12 +359,15 @@ impl BlueprintCanvasView {
             let timer = cx.update(|app| app.background_executor().timer(SINGLE_CLICK_DELAY));
             timer.await;
             let _ = view.update(cx, |view, cx| {
-                let armed = view.pending_single.take();
-                match armed {
-                    Some((pending_name, input)) if pending_name == name => {
-                        view.begin_rename(name, input, cx)
-                    }
-                    other => view.pending_single = other,
+                // On a mismatch a newer arm replaced this one; it survives
+                // untouched for its own timer to resolve.
+                if view
+                    .pending_single
+                    .as_ref()
+                    .is_some_and(|(pending_name, _)| *pending_name == name)
+                    && let Some((_, input)) = view.pending_single.take()
+                {
+                    view.begin_rename(name, input, cx);
                 }
             });
         })
@@ -350,6 +399,29 @@ impl BlueprintCanvasView {
         cx.notify();
     }
 
+    /// Opens (or focuses) an inner editor tab bound to `text`, mirroring the
+    /// reference's `openEditorTab`; `active_tab == 0` is the diagram itself.
+    fn open_editor_tab(
+        &mut self,
+        key: String,
+        title: String,
+        text: String,
+        target: EditorTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.editor_tabs.iter().position(|tab| tab.key == key) {
+            self.active_tab = index + 1;
+            cx.notify();
+            return;
+        }
+        let editor = cx.new(|cx| TextView::new(&text, cx));
+        self.observe_editor(&editor, target, cx);
+        self.editor_tabs
+            .push(CanvasEditorTab { key, title, editor });
+        self.active_tab = self.editor_tabs.len();
+        cx.notify();
+    }
+
     /// Double click on a state: focus or open its body editor tab, mirroring
     /// `IsmaBlueprintViewModel.handleStateDoubleClick` -> `openStateEditorTab`.
     fn open_state_editor_tab(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -360,21 +432,13 @@ impl BlueprintCanvasView {
         else {
             return;
         };
-        let key = format!("state:{name}");
-        if let Some(index) = self.editor_tabs.iter().position(|tab| tab.key == key) {
-            self.active_tab = index + 1;
-            cx.notify();
-            return;
-        }
-        let editor = cx.new(|cx| TextView::new(&text, cx));
-        self.observe_editor(&editor, EditorTarget::State(name.to_string()), cx);
-        self.editor_tabs.push(CanvasEditorTab {
-            key,
-            title: name.to_string(),
-            editor: editor.clone(),
-        });
-        self.active_tab = self.editor_tabs.len();
-        cx.notify();
+        self.open_editor_tab(
+            format!("state:{name}"),
+            name.to_string(),
+            text,
+            EditorTarget::State(name.to_string()),
+            cx,
+        );
     }
 
     /// Double click on a loop arrowhead: the "<state> (loop)" editor tab.
@@ -382,22 +446,14 @@ impl BlueprintCanvasView {
         let Some(loop_tx) = self.model.loop_transactions.get(index) else {
             return;
         };
-        let key = format!("loop:{index}");
-        if let Some(position) = self.editor_tabs.iter().position(|tab| tab.key == key) {
-            self.active_tab = position + 1;
-            cx.notify();
-            return;
-        }
         let title = format!("{} (loop)", loop_tx.state_name);
-        let editor = cx.new(|cx| TextView::new(&loop_tx.text, cx));
-        self.observe_editor(&editor, EditorTarget::Loop(index), cx);
-        self.editor_tabs.push(CanvasEditorTab {
-            key,
+        self.open_editor_tab(
+            format!("loop:{index}"),
             title,
-            editor: editor.clone(),
-        });
-        self.active_tab = self.editor_tabs.len();
-        cx.notify();
+            loop_tx.text.clone(),
+            EditorTarget::Loop(index),
+            cx,
+        );
     }
 
     fn close_editor_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -454,7 +510,7 @@ impl BlueprintCanvasView {
         self.observers.push(subscription);
     }
 
-    fn open_arrow_editor(
+    fn open_transition_editor(
         &mut self,
         index: usize,
         window: &mut gpui_kit::Window,
@@ -476,31 +532,36 @@ impl BlueprintCanvasView {
         // leased. Each writes only while its own transaction is open, and
         // dies with the editor instead of piling up.
         let alias_subscription = cx.observe(&alias, move |view, _event, cx| {
-            if view.arrow_editor.as_ref().map(|(open, _, _)| *open) == Some(target_index) {
+            if view.transition_editor_open_index() == Some(target_index) {
                 let value = alias_for_obs.read_with(cx, |input, _| input.value().to_string());
                 view.model.transactions[target_index].alias = value;
                 cx.notify();
             }
         });
         let predicate_subscription = cx.observe(&predicate, move |view, _event, cx| {
-            if view.arrow_editor.as_ref().map(|(open, _, _)| *open) == Some(target_index) {
+            if view.transition_editor_open_index() == Some(target_index) {
                 let value = predicate_for_obs.read_with(cx, |input, _| input.value().to_string());
                 view.model.transactions[target_index].predicate = value;
                 cx.notify();
             }
         });
-        self.arrow_editor_subs.clear();
-        self.arrow_editor_subs.push(alias_subscription);
-        self.arrow_editor_subs.push(predicate_subscription);
-        self.arrow_editor = Some((index, alias, predicate));
+        self.transition_editor_subs.clear();
+        self.transition_editor_subs.push(alias_subscription);
+        self.transition_editor_subs.push(predicate_subscription);
+        self.transition_editor = Some((index, alias, predicate));
         cx.notify();
     }
 
-    fn close_arrow_editor(&mut self, cx: &mut Context<Self>) {
-        if self.arrow_editor.take().is_some() {
-            self.arrow_editor_subs.clear();
+    fn close_transition_editor(&mut self, cx: &mut Context<Self>) {
+        if self.transition_editor.take().is_some() {
+            self.transition_editor_subs.clear();
             cx.notify();
         }
+    }
+
+    /// Index of the transition whose editor popover is open, if any.
+    fn transition_editor_open_index(&self) -> Option<usize> {
+        self.transition_editor.as_ref().map(|(index, _, _)| *index)
     }
 
     /// True when the point falls inside a state box: boxes sit over the
@@ -519,13 +580,13 @@ impl BlueprintCanvasView {
     #[cfg(test)]
     fn edge_segments(&self) -> Vec<((f64, f64), (f64, f64))> {
         (0..self.model.transactions.len())
-            .filter_map(|index| self.transaction_segment(index))
+            .filter_map(|index| self.transition_segment(index))
             .collect()
     }
 
     /// The drawn segment of transition `index`: the centre line shifted
     /// perpendicular by [`arrow_offset`], trimmed to the state boxes.
-    fn transaction_segment(&self, index: usize) -> Option<((f64, f64), (f64, f64))> {
+    fn transition_segment(&self, index: usize) -> Option<((f64, f64), (f64, f64))> {
         let transaction = self.model.transactions.get(index)?;
         let start = self.center(&transaction.start_state_name)?;
         let end = self.center(&transaction.end_state_name)?;
@@ -544,10 +605,10 @@ impl BlueprintCanvasView {
         ))
     }
 
-    fn transaction_hit(&self, point: (f64, f64)) -> Option<usize> {
+    fn transition_hit(&self, point: (f64, f64)) -> Option<usize> {
         (0..self.model.transactions.len()).find_map(|index| {
-            let (from, to) = self.transaction_segment(index)?;
-            (point_segment_distance(point, from, to) < 8.0).then_some(index)
+            let (from, to) = self.transition_segment(index)?;
+            (point_segment_distance(point, from, to) < TRANSITION_HIT_RADIUS).then_some(index)
         })
     }
 
@@ -557,12 +618,10 @@ impl BlueprintCanvasView {
             .iter()
             .enumerate()
             .find_map(|(index, loop_tx)| {
-                // The loop arc leaves the top edge of the box; hit-test its area.
-                self.center(&loop_tx.state_name).and_then(|(x, y)| {
-                    let top = y - BOX_H as f64 / 2.0;
-                    (point_segment_distance(point, (x, top), (x + 30.0, top - 45.0)) < 45.0)
-                        .then_some(index)
-                })
+                // The loop arc leaves the top edge of the box; hit-test the
+                // drawn arc itself.
+                let arc = loop_arc(self.center(&loop_tx.state_name)?);
+                arc_hit(&arc, point, LOOP_ARC_HIT_RADIUS).then_some(index)
             })
     }
 
@@ -576,16 +635,9 @@ impl BlueprintCanvasView {
         ))
     }
 
-    /// Drops drag state left behind by a release the canvas never saw.
-    fn clear_stale_drag(&mut self) {
-        if self.dragging.is_some() && self.drag_origin.is_none() {
-            self.dragging = None;
-            self.drag_moved = false;
-        }
-    }
-
-    /// Ends an in-flight drag without the click behaviour of a release
-    /// inside the canvas.
+    /// Ends an in-flight drag — or clears any drag state left behind by a
+    /// release the canvas never saw — without the click behaviour of a
+    /// release inside the canvas. The only place drag state is cleared.
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
         self.dragging = None;
         self.drag_origin = None;
@@ -610,9 +662,16 @@ impl BlueprintCanvasView {
         })
     }
 
+    /// Canvas position of state `name`, when the model still carries it.
+    fn state_position(&self, name: &str) -> Option<(f64, f64)> {
+        self.states()
+            .find(|state| state.name == name)
+            .map(|state| (state.canvas_position_x, state.canvas_position_y))
+    }
+
     /// Moves a state to a new canvas position; used by the drag handlers and
     /// by tests.
-    fn move_state_inner(&mut self, name: &str, x: f64, y: f64) {
+    fn move_state(&mut self, name: &str, x: f64, y: f64) {
         let (x, y) = (x.max(0.0), y.max(0.0));
         if self.model.main.name == name {
             self.model.main.canvas_position_x = x;
@@ -632,8 +691,8 @@ impl BlueprintCanvasView {
     }
 
     fn canvas_size(&self) -> Size<Pixels> {
-        let mut width = 800.0_f32;
-        let mut height = 600.0_f32;
+        let mut width = MIN_CANVAS_WIDTH;
+        let mut height = MIN_CANVAS_HEIGHT;
         for state in self.states() {
             width = width.max(state.canvas_position_x as f32 + BOX_W + MARGIN);
             height = height.max(state.canvas_position_y as f32 + BOX_H + MARGIN);
@@ -747,14 +806,15 @@ impl BlueprintCanvasView {
                             CanvasMode::Idle => {}
                         }
                         if event.button == MouseButton::Left {
-                            view.last_click_count = event.click_count;
+                            // Skip states missing from the model instead
+                            // of fabricating a position for them.
+                            let Some(position) = view.state_position(&name) else {
+                                return;
+                            };
                             view.dragging = Some(name.clone());
                             view.drag_origin =
                                 Some((f64::from(event.position.x), f64::from(event.position.y)));
-                            view.drag_from = Some((
-                                state_position_x(view, &name),
-                                state_position_y(view, &name),
-                            ));
+                            view.drag_from = Some(position);
                             view.drag_moved = false;
                             cx.notify();
                         }
@@ -763,155 +823,134 @@ impl BlueprintCanvasView {
             )
             .into_any_element()
     }
-}
 
-fn state_position_x(view: &BlueprintCanvasView, name: &str) -> f64 {
-    view.states()
-        .find(|state| state.name == name)
-        .map(|state| state.canvas_position_x)
-        .unwrap_or(0.0)
-}
-
-fn state_position_y(view: &BlueprintCanvasView, name: &str) -> f64 {
-    view.states()
-        .find(|state| state.name == name)
-        .map(|state| state.canvas_position_y)
-        .unwrap_or(0.0)
-}
-
-/// Perpendicular line shift for direction `(dx, dy)`, mirroring the
-/// reference `calculateArrowGeometry`: antiparallel directions land on
-/// opposite sides of the centre line.
-fn arrow_offset(dx: f64, dy: f64) -> (f64, f64) {
-    // sin/cos of `atan2(dx, dy) + π/2` reduce to the unit perpendicular
-    // `(dy, -dx) / L`, which keeps the per-frame paint free of trig.
-    let len = (dx * dx + dy * dy).sqrt().max(f64::EPSILON);
-    (ARROW_LINE_OFFSET * dy / len, -ARROW_LINE_OFFSET * dx / len)
-}
-
-/// Parameter along `from + t*dir` where the ray leaves the box centred at
-/// `center` (the ray starts inside it).
-fn box_exit_t(center: (f64, f64), from: (f64, f64), dir: (f64, f64)) -> f64 {
-    let mut t = f64::INFINITY;
-    for (c, p, d, h) in [
-        (center.0, from.0, dir.0, BOX_W as f64 / 2.0),
-        (center.1, from.1, dir.1, BOX_H as f64 / 2.0),
-    ] {
-        if d.abs() > f64::EPSILON {
-            let (lo, hi) = ((c - h - p) / d, (c + h - p) / d);
-            t = t.min(hi.max(lo));
-        }
-    }
-    t
-}
-
-/// Parameter along `from + t*dir` where the segment first enters the box
-/// centred at `center` (clamped to the segment itself).
-fn box_entry_t(center: (f64, f64), from: (f64, f64), dir: (f64, f64)) -> f64 {
-    let mut t: f64 = 0.0;
-    for (c, p, d, h) in [
-        (center.0, from.0, dir.0, BOX_W as f64 / 2.0),
-        (center.1, from.1, dir.1, BOX_H as f64 / 2.0),
-    ] {
-        if d.abs() > f64::EPSILON {
-            let (lo, hi) = ((c - h - p) / d, (c + h - p) / d);
-            t = t.max(lo.min(hi));
-        }
-    }
-    t
-}
-
-/// Distance from `point` to the segment `a`..`b`, for arrow hit tests.
-fn point_segment_distance(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (px, py) = point;
-    let (ax, ay) = a;
-    let (bx, by) = b;
-    let dx = bx - ax;
-    let dy = by - ay;
-    let length = dx * dx + dy * dy;
-    let t = if length == 0.0 {
-        0.0
-    } else {
-        (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0)
-    };
-    let closest = (ax + t * dx, ay + t * dy);
-    ((px - closest.0) * (px - closest.0) + (py - closest.1) * (py - closest.1)).sqrt()
-}
-
-/// Filled triangle at `to`, oriented along `from` -> `to`.
-fn paint_arrow_head(
-    window: &mut gpui_kit::Window,
-    from: (f64, f64),
-    to: (f64, f64),
-    color: gpui_kit::Hsla,
-    origin: (f32, f32),
-) {
-    let dx = to.0 - from.0;
-    let dy = to.1 - from.1;
-    let len = (dx * dx + dy * dy).sqrt().max(f64::EPSILON);
-    let ux = dx / len;
-    let uy = dy / len;
-    let base = (to.0 - ux * 10.0, to.1 - uy * 10.0);
-    let side = (-uy * 4.5, ux * 4.5);
-    let mut head = gpui_kit::PathBuilder::fill();
-    head.add_polygon(
-        &[
-            gpui_kit::point(px(to.0 as f32 + origin.0), px(to.1 as f32 + origin.1)),
-            gpui_kit::point(
-                px((base.0 + side.0) as f32 + origin.0),
-                px((base.1 + side.1) as f32 + origin.1),
-            ),
-            gpui_kit::point(
-                px((base.0 - side.0) as f32 + origin.0),
-                px((base.1 - side.1) as f32 + origin.1),
-            ),
-        ],
-        true,
-    );
-    if let Ok(head) = head.build() {
-        window.paint_path(head, color);
-    }
-}
-
-impl Render for BlueprintCanvasView {
-    fn render(
+    /// Canvas mouse-down: removes the hit transition in removal mode, and in
+    /// idle mode cancels the rename, opens the loop tab on a double click,
+    /// or toggles the transition editor on the hit edge.
+    fn on_canvas_pointer_down(
         &mut self,
+        event: &MouseDownEvent,
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        if self.rename_focus_pending {
-            self.rename_focus_pending = false;
-            if let Some(input) = self.rename_input.clone() {
-                // Focus after the current dispatch so the field owns the
-                // keyboard as soon as it appears; the reference's inline
-                // rename starts with the field focused.
-                window.defer(cx, move |window, cx| {
-                    input.update(cx, |input, cx| input.focus(window, cx));
-                });
+    ) {
+        let Some(point) = self.canvas_point(event.position) else {
+            return;
+        };
+        match self.mode.clone() {
+            CanvasMode::RemoveTransition => {
+                if let Some(index) = self.transition_hit(point) {
+                    self.transition_editor = None;
+                    self.model.transactions.remove(index);
+                } else if let Some(index) = self.loop_hit(point) {
+                    self.model.loop_transactions.remove(index);
+                }
+                cx.notify();
+            }
+            CanvasMode::Idle => {
+                self.stop_rename(cx);
+                if event.click_count >= 2
+                    && let Some(index) = self.loop_hit(point)
+                {
+                    self.pending_single = None;
+                    self.open_loop_editor_tab(index, cx);
+                    return;
+                }
+                if !self.point_in_state(point) {
+                    match self.transition_hit(point) {
+                        Some(index) if self.transition_editor_open_index() == Some(index) => {
+                            self.close_transition_editor(cx);
+                        }
+                        Some(index) => {
+                            self.open_transition_editor(index, window, cx);
+                        }
+                        None => self.close_transition_editor(cx),
+                    }
+                }
+            }
+            _ => self.stop_rename(cx),
+        }
+    }
+
+    /// Canvas mouse-move: drags the grabbed state, past the slop threshold.
+    fn on_canvas_pointer_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((origin, from)) = self.drag_origin.zip(self.drag_from) else {
+            return;
+        };
+        let Some(name) = self.dragging.clone() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let dx = f64::from(event.position.x) - origin.0;
+        let dy = f64::from(event.position.y) - origin.1;
+        if dx.abs() > DRAG_SLOP || dy.abs() > DRAG_SLOP {
+            self.drag_moved = true;
+        }
+        // Snap to whole pixels: fractional positions
+        // invalidate the layout cache on every pointer
+        // event.
+        let x = (from.0 + dx).round();
+        let y = (from.1 + dy).round();
+        self.move_state(&name, x, y);
+        cx.notify();
+    }
+
+    /// Canvas mouse-up: a release without travel is a click, which opens the
+    /// state editor on the second click and arms the rename on the first.
+    fn on_canvas_pointer_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked = !self.drag_moved;
+        let dragged = self.dragging.take();
+        if clicked
+            && self.mode == CanvasMode::Idle
+            && self.renaming.is_none()
+            && let Some(name) = dragged
+        {
+            if event.click_count >= 2 {
+                self.pending_single = None;
+                self.open_state_editor_tab(&name, cx);
+            } else {
+                self.arm_single_click(name, window, cx);
             }
         }
-        let theme = cx.theme();
-        let canvas = self.canvas_size();
-        let weak = self.weak.clone();
-        let weak_up = weak.clone();
-        let weak_up_out = weak.clone();
-        let weak_down = weak.clone();
-        let selected_index = self.arrow_editor.as_ref().map(|(index, _, _)| *index);
-        let edges: Vec<EdgeDraw> = (0..self.model.transactions.len())
-            .filter_map(|index| {
-                let (from, to) = self.transaction_segment(index)?;
-                Some((from, to, selected_index == Some(index)))
-            })
-            .collect();
-        let loops: Vec<(f64, f64)> = self
-            .model
-            .loop_transactions
-            .iter()
-            .filter_map(|loop_tx| self.center(&loop_tx.state_name))
-            .collect();
-        let stroke = theme.colors.muted_foreground;
-        let accent = theme.colors.accent;
+        self.finish_drag(cx);
+    }
 
+    /// Anchor positions and text of every transition label: the line midpoint
+    /// shifted perpendicular, like the reference's label anchor.
+    fn transaction_label_positions(&self) -> Vec<((f64, f64), String)> {
+        self.model
+            .transactions
+            .iter()
+            .filter_map(|transaction| {
+                let text = if transaction.predicate.is_empty() {
+                    transaction.alias.clone()
+                } else {
+                    transaction.predicate.clone()
+                };
+                if text.is_empty() {
+                    return None;
+                }
+                let start = self.center(&transaction.start_state_name)?;
+                let end = self.center(&transaction.end_state_name)?;
+                let (perp_x, perp_y) = perp_unit(end.0 - start.0, end.1 - start.1);
+                Some((
+                    (
+                        (start.0 + end.0) / 2.0 + ARROW_LABEL_X_OFFSET * perp_x,
+                        (start.1 + end.1) / 2.0 + ARROW_LABEL_Y_OFFSET * perp_y,
+                    ),
+                    text,
+                ))
+            })
+            .collect()
+    }
+
+    fn render_toolbar(&self, theme: &Theme) -> gpui_kit::AnyElement {
         let transition_active = matches!(self.mode, CanvasMode::AddTransition(_));
         let remove_state_active = self.mode == CanvasMode::RemoveState;
         let remove_transition_active = self.mode == CanvasMode::RemoveTransition;
@@ -919,7 +958,7 @@ impl Render for BlueprintCanvasView {
         let weak_transition = self.weak.clone();
         let weak_remove_state = self.weak.clone();
         let weak_remove_transition = self.weak.clone();
-        let toolbar = h_flex()
+        h_flex()
             .gap_2()
             .px_2()
             .py_1()
@@ -973,93 +1012,77 @@ impl Render for BlueprintCanvasView {
                             view.toggle_mode(CanvasMode::RemoveTransition, cx)
                         });
                     }),
-            );
+            )
+            .into_any_element()
+    }
 
-        let canvas_origin = Rc::clone(&self.canvas_origin);
-        let mut labels = Vec::new();
-        for transaction in &self.model.transactions {
-            if let (Some(start), Some(end)) = (
-                self.center(&transaction.start_state_name),
-                self.center(&transaction.end_state_name),
-            ) {
-                let text = if transaction.predicate.is_empty() {
-                    transaction.alias.clone()
-                } else {
-                    transaction.predicate.clone()
-                };
-                if !text.is_empty() {
-                    // Reference label anchor: midpoint shifted along the
-                    // same angle as the line offset.
-                    let dx = end.0 - start.0;
-                    let dy = end.1 - start.1;
-                    let len = (dx * dx + dy * dy).sqrt().max(f64::EPSILON);
-                    labels.push((
-                        (start.0 + end.0) / 2.0 + ARROW_LABEL_X_OFFSET * dy / len,
-                        (start.1 + end.1) / 2.0 - ARROW_LABEL_Y_OFFSET * dx / len,
-                        text,
-                    ));
-                }
-            }
-        }
-
-        // Floating editor anchored at the arrow midpoint, like the
-        // reference's `EditArrowPopOver`: reference width 300, padding 10,
-        // corner radius 5, plus elevation so it reads as an overlay.
-        let arrow_editor_element: gpui_kit::AnyElement =
-            match self
-                .arrow_editor
-                .as_ref()
-                .and_then(|(index, alias, predicate)| {
-                    let transaction = self.model.transactions.get(*index)?;
-                    let (from, to) = self.transaction_segment(*index)?;
-                    let weak_esc = self.weak.clone();
-                    Some(
-                        div()
-                            .absolute()
-                            .left(px(((from.0 + to.0) / 2.0 - 150.0) as f32))
-                            .top(px(((from.1 + to.1) / 2.0 + 10.0) as f32))
-                            .w(px(300.0))
-                            .p(px(10.0))
-                            .rounded(px(5.0))
-                            .shadow_md()
-                            .border_1()
-                            .border_color(theme.colors.border)
-                            .bg(theme.colors.background)
-                            .on_mouse_down(MouseButton::Left, move |_event, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_key_down(move |event: &gpui_kit::KeyDownEvent, _window, cx| {
-                                let _ = weak_esc.update(cx, |view, cx| {
-                                    if event.keystroke.key == "escape" {
-                                        view.close_arrow_editor(cx);
-                                    }
-                                });
-                            })
-                            .child(
-                                v_flex()
-                                    .gap_2()
-                                    .child(
-                                        Label::new(format!(
-                                            "{} → {}",
-                                            transaction.start_state_name,
-                                            transaction.end_state_name
-                                        ))
-                                        .text_sm()
-                                        .text_color(theme.colors.muted_foreground),
-                                    )
-                                    .child(Label::new("Alias (optional)").text_sm())
-                                    .child(Input::new(alias))
-                                    .child(Label::new("Predicate").text_sm())
-                                    .child(Input::new(predicate)),
-                            )
-                            .into_any_element(),
+    /// Floating transition editor anchored at the arrow midpoint, like the
+    /// reference's `EditArrowPopOver`, plus elevation so it reads as an
+    /// overlay.
+    fn render_transition_editor(&self, theme: &Theme) -> gpui_kit::AnyElement {
+        let Some(index) = self.transition_editor_open_index() else {
+            return div().into_any_element();
+        };
+        let Some(transaction) = self.model.transactions.get(index) else {
+            return div().into_any_element();
+        };
+        let Some((from, to)) = self.transition_segment(index) else {
+            return div().into_any_element();
+        };
+        let Some((alias, predicate)) = self
+            .transition_editor
+            .as_ref()
+            .map(|(_, alias, predicate)| (alias.clone(), predicate.clone()))
+        else {
+            return div().into_any_element();
+        };
+        let weak = self.weak.clone();
+        div()
+            .absolute()
+            .left(px(
+                ((from.0 + to.0) / 2.0 - f64::from(TRANSITION_EDITOR_WIDTH) / 2.0) as f32,
+            ))
+            .top(px(
+                ((from.1 + to.1) / 2.0 + f64::from(TRANSITION_EDITOR_DROP)) as f32,
+            ))
+            .w(px(TRANSITION_EDITOR_WIDTH))
+            .p(TRANSITION_EDITOR_PADDING)
+            .rounded(TRANSITION_EDITOR_RADIUS)
+            .shadow_md()
+            .border_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.background)
+            .on_mouse_down(MouseButton::Left, move |_event, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event: &gpui_kit::KeyDownEvent, _window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if event.keystroke.key == "escape" {
+                        view.close_transition_editor(cx);
+                    }
+                });
+            })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        Label::new(format!(
+                            "{} → {}",
+                            transaction.start_state_name, transaction.end_state_name
+                        ))
+                        .text_sm()
+                        .text_color(theme.colors.muted_foreground),
                     )
-                }) {
-                Some(element) => element,
-                None => div().into_any_element(),
-            };
+                    .child(Label::new("Alias (optional)").text_sm())
+                    .child(Input::new(&alias))
+                    .child(Label::new("Predicate").text_sm())
+                    .child(Input::new(&predicate)),
+            )
+            .into_any_element()
+    }
 
-        let tab_strip = h_flex()
+    fn render_tab_strip(&self, theme: &Theme) -> gpui_kit::AnyElement {
+        h_flex()
             .gap_1()
             .px_2()
             .py_1()
@@ -1071,8 +1094,41 @@ impl Render for BlueprintCanvasView {
                     .iter()
                     .enumerate()
                     .map(|(index, tab)| self.tab_chip(&tab.title, index + 1, true, theme)),
-            );
-        let canvas_content: gpui_kit::AnyElement = div()
+            )
+            .into_any_element()
+    }
+
+    /// The diagram itself: the sized canvas with the painted edges and loop
+    /// arcs, the transition labels, the state boxes, and the open transition
+    /// editor.
+    fn render_diagram_canvas(&self, theme: &Theme) -> gpui_kit::AnyElement {
+        let canvas = self.canvas_size();
+        let stroke = theme.colors.muted_foreground;
+        let accent = theme.colors.accent;
+        let selected_index = self.transition_editor_open_index();
+        let edges: Vec<TransitionEdge> = (0..self.model.transactions.len())
+            .filter_map(|index| {
+                let (from, to) = self.transition_segment(index)?;
+                Some(TransitionEdge {
+                    from,
+                    to,
+                    selected: selected_index == Some(index),
+                })
+            })
+            .collect();
+        let arcs: Vec<LoopArc> = self
+            .model
+            .loop_transactions
+            .iter()
+            .filter_map(|loop_tx| self.center(&loop_tx.state_name).map(loop_arc))
+            .collect();
+        let labels = self.transaction_label_positions();
+        let canvas_origin = Rc::clone(&self.canvas_origin);
+        let weak_down = self.weak.clone();
+        let weak_move = self.weak.clone();
+        let weak_up = self.weak.clone();
+        let weak_up_out = self.weak.clone();
+        div()
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
@@ -1101,65 +1157,19 @@ impl Render for BlueprintCanvasView {
                                             f32::from(bounds.origin.x),
                                             f32::from(bounds.origin.y),
                                         );
-                                        for (from, to, selected) in &edges {
-                                            let color = if *selected { accent } else { stroke };
-                                            let mut line = gpui_kit::PathBuilder::stroke(px(1.5));
-                                            line.move_to(gpui_kit::point(
-                                                px(from.0 as f32 + origin.0),
-                                                px(from.1 as f32 + origin.1),
-                                            ));
-                                            line.line_to(gpui_kit::point(
-                                                px(to.0 as f32 + origin.0),
-                                                px(to.1 as f32 + origin.1),
-                                            ));
-                                            if let Ok(line) = line.build() {
-                                                window.paint_path(line, color);
-                                            }
-                                            paint_arrow_head(window, *from, *to, color, origin);
-                                        }
-                                        for (x, y) in &loops {
-                                            let top = y - BOX_H as f64 / 2.0;
-                                            let mut arc = gpui_kit::PathBuilder::stroke(px(1.5));
-                                            arc.move_to(gpui_kit::point(
-                                                px(*x as f32 + origin.0),
-                                                px(top as f32 + origin.1),
-                                            ));
-                                            arc.cubic_bezier_to(
-                                                gpui_kit::point(
-                                                    px((*x + 60.0) as f32 + origin.0),
-                                                    px(top as f32 + origin.1),
-                                                ),
-                                                gpui_kit::point(
-                                                    px((*x + 40.0) as f32 + origin.0),
-                                                    px((top - 60.0) as f32 + origin.1),
-                                                ),
-                                                gpui_kit::point(
-                                                    px((*x + 90.0) as f32 + origin.0),
-                                                    px((top - 60.0) as f32 + origin.1),
-                                                ),
-                                            );
-                                            if let Ok(arc) = arc.build() {
-                                                window.paint_path(arc, stroke);
-                                            }
-                                            paint_arrow_head(
-                                                window,
-                                                (*x + 90.0, top - 60.0),
-                                                (*x + 60.0, top),
-                                                stroke,
-                                                origin,
-                                            );
-                                        }
+                                        paint_transitions(window, &edges, origin, stroke, accent);
+                                        paint_loop_arcs(window, &arcs, origin, stroke);
                                     },
                                 )
                                 .w(canvas.width)
                                 .h(canvas.height),
                             ),
                     )
-                    .children(labels.into_iter().map(|(x, y, text)| {
+                    .children(labels.into_iter().map(|((x, y), text)| {
                         div()
                             .absolute()
-                            .left(px((x - 20.0) as f32))
-                            .top(px((y - 10.0) as f32))
+                            .left(px((x + LABEL_X_SHIFT) as f32))
+                            .top(px((y + LABEL_Y_SHIFT) as f32))
                             .child(
                                 Label::new(text)
                                     .text_sm()
@@ -1172,102 +1182,25 @@ impl Render for BlueprintCanvasView {
                             .enumerate()
                             .map(|(index, state)| self.render_box(state, index, theme)),
                     )
-                    .child(arrow_editor_element)
+                    .child(self.render_transition_editor(theme))
                     .on_mouse_down(
                         MouseButton::Left,
                         move |event: &MouseDownEvent, window, cx| {
                             let _ = weak_down.update(cx, |view, cx| {
-                                view.clear_stale_drag();
-                                view.last_click_count = event.click_count;
-                                let Some(point) = view.canvas_point(event.position) else {
-                                    return;
-                                };
-                                match view.mode.clone() {
-                                    CanvasMode::RemoveTransition => {
-                                        if let Some(index) = view.transaction_hit(point) {
-                                            view.arrow_editor = None;
-                                            view.model.transactions.remove(index);
-                                        } else if let Some(index) = view.loop_hit(point) {
-                                            view.model.loop_transactions.remove(index);
-                                        }
-                                        cx.notify();
-                                    }
-                                    CanvasMode::Idle => {
-                                        view.stop_rename(cx);
-                                        if event.click_count >= 2
-                                            && let Some(index) = view.loop_hit(point)
-                                        {
-                                            view.pending_single = None;
-                                            view.open_loop_editor_tab(index, cx);
-                                            return;
-                                        }
-                                        if !view.point_in_state(point) {
-                                            match view.transaction_hit(point) {
-                                                Some(index)
-                                                    if view
-                                                        .arrow_editor
-                                                        .as_ref()
-                                                        .map(|(open, _, _)| *open)
-                                                        == Some(index) =>
-                                                {
-                                                    view.close_arrow_editor(cx);
-                                                }
-                                                Some(index) => {
-                                                    view.open_arrow_editor(index, window, cx);
-                                                }
-                                                None => view.close_arrow_editor(cx),
-                                            }
-                                        }
-                                    }
-                                    _ => view.stop_rename(cx),
-                                }
+                                view.on_canvas_pointer_down(event, window, cx);
                             });
                         },
                     )
                     .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            let Some((origin, from)) = view.drag_origin.zip(view.drag_from) else {
-                                return;
-                            };
-                            let Some(name) = view.dragging.clone() else {
-                                return;
-                            };
-                            if event.pressed_button != Some(MouseButton::Left) {
-                                return;
-                            }
-                            let dx = f64::from(event.position.x) - origin.0;
-                            let dy = f64::from(event.position.y) - origin.1;
-                            if dx.abs() > 4.0 || dy.abs() > 4.0 {
-                                view.drag_moved = true;
-                            }
-                            // Snap to whole pixels: fractional positions
-                            // invalidate the layout cache on every pointer
-                            // event.
-                            let x = (from.0 + dx).round();
-                            let y = (from.1 + dy).round();
-                            view.move_state_inner(&name, x, y);
-                            cx.notify();
+                        let _ = weak_move.update(cx, |view, cx| {
+                            view.on_canvas_pointer_move(event, cx);
                         });
                     })
                     .on_mouse_up(
                         MouseButton::Left,
-                        move |event: &gpui_kit::MouseUpEvent, window, cx| {
+                        move |event: &MouseUpEvent, window, cx| {
                             let _ = weak_up.update(cx, |view, cx| {
-                                let clicked = !view.drag_moved;
-                                let dragged = view.dragging.take();
-                                if clicked
-                                    && view.mode == CanvasMode::Idle
-                                    && view.renaming.is_none()
-                                    && let Some(name) = dragged
-                                {
-                                    if event.click_count >= 2 {
-                                        view.pending_single = None;
-                                        view.open_state_editor_tab(&name, cx);
-                                    } else {
-                                        view.arm_single_click(name, window, cx);
-                                    }
-                                }
-                                view.finish_drag(cx);
+                                view.on_canvas_pointer_up(event, window, cx);
                             });
                         },
                     )
@@ -1275,8 +1208,12 @@ impl Render for BlueprintCanvasView {
                         let _ = weak_up_out.update(cx, |view, cx| view.finish_drag(cx));
                     }),
             )
-            .into_any_element();
-        let content: gpui_kit::AnyElement = match self
+            .into_any_element()
+    }
+
+    /// The active inner editor tab, or the diagram canvas when none is open.
+    fn render_content(&self, theme: &Theme) -> gpui_kit::AnyElement {
+        match self
             .active_tab
             .checked_sub(1)
             .and_then(|index| self.editor_tabs.get(index))
@@ -1286,14 +1223,229 @@ impl Render for BlueprintCanvasView {
                 .min_h_0()
                 .child(tab.editor.clone())
                 .into_any_element(),
-            None => canvas_content,
-        };
+            None => self.render_diagram_canvas(theme),
+        }
+    }
+}
+
+/// Unit vector perpendicular to direction `(dx, dy)`; antiparallel
+/// directions land on opposite sides of the centre line.
+fn perp_unit(dx: f64, dy: f64) -> (f64, f64) {
+    // sin/cos of `atan2(dx, dy) + π/2` reduce to the unit perpendicular
+    // `(dy, -dx) / L`, which keeps the per-frame paint free of trig.
+    let len = (dx * dx + dy * dy).sqrt().max(f64::EPSILON);
+    (dy / len, -dx / len)
+}
+
+/// Perpendicular line shift for direction `(dx, dy)`, mirroring the
+/// reference `calculateArrowGeometry`: antiparallel directions land on
+/// opposite sides of the centre line.
+fn arrow_offset(dx: f64, dy: f64) -> (f64, f64) {
+    let (perp_x, perp_y) = perp_unit(dx, dy);
+    (ARROW_LINE_OFFSET * perp_x, ARROW_LINE_OFFSET * perp_y)
+}
+
+/// Parameter along `from + t*dir` where the ray leaves the box centred at
+/// `center` (the ray starts inside it).
+fn box_exit_t(center: (f64, f64), from: (f64, f64), dir: (f64, f64)) -> f64 {
+    let mut t = f64::INFINITY;
+    for (c, p, d, h) in [
+        (center.0, from.0, dir.0, BOX_W as f64 / 2.0),
+        (center.1, from.1, dir.1, BOX_H as f64 / 2.0),
+    ] {
+        if d.abs() > f64::EPSILON {
+            let (lo, hi) = ((c - h - p) / d, (c + h - p) / d);
+            t = t.min(hi.max(lo));
+        }
+    }
+    t
+}
+
+/// Parameter along `from + t*dir` where the segment first enters the box
+/// centred at `center` (clamped to the segment itself).
+fn box_entry_t(center: (f64, f64), from: (f64, f64), dir: (f64, f64)) -> f64 {
+    let mut t: f64 = 0.0;
+    for (c, p, d, h) in [
+        (center.0, from.0, dir.0, BOX_W as f64 / 2.0),
+        (center.1, from.1, dir.1, BOX_H as f64 / 2.0),
+    ] {
+        if d.abs() > f64::EPSILON {
+            let (lo, hi) = ((c - h - p) / d, (c + h - p) / d);
+            t = t.max(lo.min(hi));
+        }
+    }
+    t
+}
+
+/// Distance from `point` to the segment `a`..`b`, for arrow hit tests.
+fn point_segment_distance(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (px, py) = point;
+    let (ax, ay) = a;
+    let (bx, by) = b;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let length = dx * dx + dy * dy;
+    let t = if length == 0.0 {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0)
+    };
+    let closest = (ax + t * dx, ay + t * dy);
+    ((px - closest.0) * (px - closest.0) + (py - closest.1) * (py - closest.1)).sqrt()
+}
+
+/// The loop arc drawn for a state centred at `center`: it leaves the top
+/// edge of the box and bulges up and to the right.
+fn loop_arc(center: (f64, f64)) -> LoopArc {
+    let top = center.1 - BOX_H as f64 / 2.0;
+    LoopArc {
+        start: (center.0, top),
+        cp1: (center.0 + LOOP_ARC_CP1_DX, top),
+        cp2: (center.0 + LOOP_ARC_CP2_DX, top - LOOP_ARC_RISE),
+        end: (center.0 + LOOP_ARC_END_DX, top - LOOP_ARC_RISE),
+    }
+}
+
+/// Point on the cubic bezier `start -> cp1 -> cp2 -> end` at parameter `t`.
+fn bezier_point(arc: &LoopArc, t: f64) -> (f64, f64) {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    (
+        a * arc.start.0 + b * arc.cp1.0 + c * arc.cp2.0 + d * arc.end.0,
+        a * arc.start.1 + b * arc.cp1.1 + c * arc.cp2.1 + d * arc.end.1,
+    )
+}
+
+/// True when `point` falls within `radius` of `arc`, which is sampled into a
+/// polyline so the hit region covers the whole drawn arc.
+fn arc_hit(arc: &LoopArc, point: (f64, f64), radius: f64) -> bool {
+    let polyline: Vec<(f64, f64)> = (0..=LOOP_ARC_HIT_SAMPLES)
+        .map(|i| bezier_point(arc, i as f64 / LOOP_ARC_HIT_SAMPLES as f64))
+        .collect();
+    polyline
+        .windows(2)
+        .any(|pair| point_segment_distance(point, pair[0], pair[1]) < radius)
+}
+
+/// Filled triangle at `to`, oriented along `from` -> `to`.
+fn paint_arrow_head(
+    window: &mut gpui_kit::Window,
+    from: (f64, f64),
+    to: (f64, f64),
+    color: gpui_kit::Hsla,
+    origin: (f32, f32),
+) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = (dx * dx + dy * dy).sqrt().max(f64::EPSILON);
+    let ux = dx / len;
+    let uy = dy / len;
+    let base = (to.0 - ux * ARROW_HEAD_LENGTH, to.1 - uy * ARROW_HEAD_LENGTH);
+    let side = (-uy * ARROW_HEAD_HALF_WIDTH, ux * ARROW_HEAD_HALF_WIDTH);
+    let mut head = gpui_kit::PathBuilder::fill();
+    head.add_polygon(
+        &[
+            gpui_kit::point(px(to.0 as f32 + origin.0), px(to.1 as f32 + origin.1)),
+            gpui_kit::point(
+                px((base.0 + side.0) as f32 + origin.0),
+                px((base.1 + side.1) as f32 + origin.1),
+            ),
+            gpui_kit::point(
+                px((base.0 - side.0) as f32 + origin.0),
+                px((base.1 - side.1) as f32 + origin.1),
+            ),
+        ],
+        true,
+    );
+    if let Ok(head) = head.build() {
+        window.paint_path(head, color);
+    }
+}
+
+/// Paints every transition edge with its arrowhead.
+fn paint_transitions(
+    window: &mut gpui_kit::Window,
+    edges: &[TransitionEdge],
+    origin: (f32, f32),
+    stroke: gpui_kit::Hsla,
+    accent: gpui_kit::Hsla,
+) {
+    for edge in edges {
+        let color = if edge.selected { accent } else { stroke };
+        let mut line = gpui_kit::PathBuilder::stroke(LINE_WIDTH);
+        line.move_to(gpui_kit::point(
+            px(edge.from.0 as f32 + origin.0),
+            px(edge.from.1 as f32 + origin.1),
+        ));
+        line.line_to(gpui_kit::point(
+            px(edge.to.0 as f32 + origin.0),
+            px(edge.to.1 as f32 + origin.1),
+        ));
+        if let Ok(line) = line.build() {
+            window.paint_path(line, color);
+        }
+        paint_arrow_head(window, edge.from, edge.to, color, origin);
+    }
+}
+
+/// Paints every loop arc with its arrowhead.
+fn paint_loop_arcs(
+    window: &mut gpui_kit::Window,
+    arcs: &[LoopArc],
+    origin: (f32, f32),
+    stroke: gpui_kit::Hsla,
+) {
+    for arc in arcs {
+        let mut path = gpui_kit::PathBuilder::stroke(LINE_WIDTH);
+        path.move_to(gpui_kit::point(
+            px(arc.start.0 as f32 + origin.0),
+            px(arc.start.1 as f32 + origin.1),
+        ));
+        path.cubic_bezier_to(
+            gpui_kit::point(
+                px(arc.cp1.0 as f32 + origin.0),
+                px(arc.cp1.1 as f32 + origin.1),
+            ),
+            gpui_kit::point(
+                px(arc.cp2.0 as f32 + origin.0),
+                px(arc.cp2.1 as f32 + origin.1),
+            ),
+            gpui_kit::point(
+                px(arc.end.0 as f32 + origin.0),
+                px(arc.end.1 as f32 + origin.1),
+            ),
+        );
+        if let Ok(path) = path.build() {
+            window.paint_path(path, stroke);
+        }
+        paint_arrow_head(window, arc.end, arc.cp1, stroke, origin);
+    }
+}
+
+impl Render for BlueprintCanvasView {
+    fn render(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.rename_focus_pending {
+            self.rename_focus_pending = false;
+            if let Some(input) = self.rename_input.clone() {
+                // Focus after the current dispatch so the field owns the
+                // keyboard as soon as it appears; the reference's inline
+                // rename starts with the field focused.
+                window.defer(cx, move |window, cx| {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                });
+            }
+        }
+        let theme = cx.theme();
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(toolbar)
-            .child(tab_strip)
-            .child(content)
+            .child(self.render_toolbar(theme))
+            .child(self.render_tab_strip(theme))
+            .child(self.render_content(theme))
     }
 }
 
@@ -1315,13 +1467,23 @@ mod tests {
         });
     }
 
+    /// Two user states: A at (0, 0) and B at (300, 0).
+    fn two_state_model() -> BlueprintModel {
+        let mut model = BlueprintModel::empty();
+        for (name, x) in [("A", 0.0), ("B", 300.0)] {
+            model.states.push(BlueprintState {
+                canvas_position_x: x,
+                canvas_position_y: 0.0,
+                name: name.into(),
+                text: String::new(),
+            });
+        }
+        model
+    }
+
     #[gpui_kit::test]
     fn canvas_renders_a_frame(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::actions::bind(cx);
-            crate::actions::set_menus(cx);
-        });
+        init(cx);
         let (view, context) =
             cx.add_window_view(|_window, cx| BlueprintCanvasView::new(BlueprintModel::empty(), cx));
         let _ = context.draw(
@@ -1332,11 +1494,7 @@ mod tests {
     }
 
     fn canvas(cx: &mut TestAppContext, model: BlueprintModel) -> Entity<BlueprintCanvasView> {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::actions::bind(cx);
-            crate::actions::set_menus(cx);
-        });
+        init(cx);
         cx.add_window_view(|_window, cx| BlueprintCanvasView::new(model, cx))
             .0
     }
@@ -1351,7 +1509,7 @@ mod tests {
             text: String::new(),
         });
         let canvas = canvas(cx, model);
-        canvas.update(cx, |canvas, _| canvas.move_state_inner("Idle", 300.0, 50.0));
+        canvas.update(cx, |canvas, _| canvas.move_state("Idle", 300.0, 50.0));
         let position = canvas.read_with(cx, |canvas, _| {
             canvas
                 .model()
@@ -1399,15 +1557,7 @@ mod tests {
     #[gpui_kit::test]
     fn antiparallel_transitions_draw_separate_clickable_edges(cx: &mut TestAppContext) {
         init(cx);
-        let mut model = BlueprintModel::empty();
-        for (name, x) in [("A", 0.0), ("B", 300.0)] {
-            model.states.push(BlueprintState {
-                canvas_position_x: x,
-                canvas_position_y: 0.0,
-                name: name.into(),
-                text: String::new(),
-            });
-        }
+        let mut model = two_state_model();
         model.transactions.push(BlueprintTransaction {
             start_state_name: "A".into(),
             end_state_name: "B".into(),
@@ -1428,7 +1578,7 @@ mod tests {
                 let probe = |index: usize| {
                     let (from, to) = segments[index];
                     let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
-                    view.transaction_hit(mid)
+                    view.transition_hit(mid)
                 };
                 (probe(0), probe(1))
             };
@@ -1437,7 +1587,7 @@ mod tests {
             (
                 segments,
                 hits,
-                view.transaction_hit(((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0)),
+                view.transition_hit(((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0)),
             )
         });
         assert_eq!(segments.len(), 2);
@@ -1450,19 +1600,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn add_transition_mode_creates_transaction_then_loop(cx: &mut TestAppContext) {
-        let mut model = BlueprintModel::empty();
-        model.states.push(BlueprintState {
-            canvas_position_x: 0.0,
-            canvas_position_y: 0.0,
-            name: "A".into(),
-            text: String::new(),
-        });
-        model.states.push(BlueprintState {
-            canvas_position_x: 300.0,
-            canvas_position_y: 0.0,
-            name: "B".into(),
-            text: String::new(),
-        });
+        let model = two_state_model();
         let view = canvas(cx, model);
         view.update(cx, |view, cx| {
             view.toggle_mode(CanvasMode::AddTransition(Vec::new()), cx);
@@ -1606,15 +1744,7 @@ mod tests {
     #[gpui_kit::test]
     fn arrow_click_at_drawn_position_opens_editor(cx: &mut TestAppContext) {
         init(cx);
-        let mut model = BlueprintModel::empty();
-        for (name, x) in [("A", 0.0), ("B", 300.0)] {
-            model.states.push(BlueprintState {
-                canvas_position_x: x,
-                canvas_position_y: 0.0,
-                name: name.into(),
-                text: String::new(),
-            });
-        }
+        let mut model = two_state_model();
         model.transactions.push(BlueprintTransaction {
             start_state_name: "A".into(),
             end_state_name: "B".into(),
@@ -1640,7 +1770,9 @@ mod tests {
             window.pointer_down(mid, MouseButton::Left, cx);
             window.pointer_up(mid, MouseButton::Left, cx);
         });
-        let editor = view.read_with(cx, |view, _| view.arrow_editor.as_ref().map(|(i, _, _)| *i));
+        let editor = view.read_with(cx, |view, _| {
+            view.transition_editor.as_ref().map(|(i, _, _)| *i)
+        });
         assert_eq!(editor, Some(0));
     }
 
@@ -1648,19 +1780,11 @@ mod tests {
     #[gpui_kit::test]
     fn remove_transition_click_at_drawn_position_removes_transaction(cx: &mut TestAppContext) {
         init(cx);
-        let mut model = BlueprintModel::empty();
-        for (name, x) in [("A", 0.0), ("B", 300.0)] {
-            model.states.push(BlueprintState {
-                canvas_position_x: x,
-                canvas_position_y: 0.0,
-                name: name.into(),
-                text: String::new(),
-            });
-        }
+        let mut model = two_state_model();
         model.transactions.push(BlueprintTransaction {
             start_state_name: "A".into(),
             end_state_name: "B".into(),
-            predicate: String::new(),
+            predicate: "p".into(),
             alias: String::new(),
         });
         let handle = cx.add_window(|_window, cx| {

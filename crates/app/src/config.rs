@@ -25,6 +25,50 @@ struct Settings {
     pub lsp: Option<String>,
 }
 
+/// The four external tools the configuration resolves.
+#[derive(Debug, Clone, Copy)]
+enum Tool {
+    Compiler,
+    Runner,
+    Grin,
+    Lsp,
+}
+
+impl Tool {
+    const ALL: [Self; 4] = [Self::Compiler, Self::Runner, Self::Grin, Self::Lsp];
+
+    /// The config key and report name of the tool.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compiler => "compiler",
+            Self::Runner => "runner",
+            Self::Grin => "grin",
+            Self::Lsp => "lsp",
+        }
+    }
+
+    /// The environment variable carrying the tool's path; exhaustive, so
+    /// every tool has exactly one env var and none falls through silently.
+    fn env_var(self) -> &'static str {
+        match self {
+            Self::Compiler => COMPILER_ENV,
+            Self::Runner => RUNNER_ENV,
+            Self::Grin => GRIN_ENV,
+            Self::Lsp => LSP_ENV,
+        }
+    }
+
+    /// The tool's configured value; blank handling stays in `resolve`.
+    fn value(self, settings: &Settings) -> Option<&str> {
+        match self {
+            Self::Compiler => settings.compiler.as_deref(),
+            Self::Runner => settings.runner.as_deref(),
+            Self::Grin => settings.grin.as_deref(),
+            Self::Lsp => settings.lsp.as_deref(),
+        }
+    }
+}
+
 /// Command-line arguments: files to open plus config overrides.
 #[derive(Debug, Default)]
 pub struct CliArgs {
@@ -90,31 +134,25 @@ impl LocalConfig {
     }
 
     pub fn compiler(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve("compiler", &self.settings.compiler, COMPILER_ENV)
+        resolve(Tool::Compiler, self.settings.compiler.as_deref())
     }
 
     pub fn runner(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve("runner", &self.settings.runner, RUNNER_ENV)
+        resolve(Tool::Runner, self.settings.runner.as_deref())
     }
 
     pub fn grin(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve("grin", &self.settings.grin, GRIN_ENV)
+        resolve(Tool::Grin, self.settings.grin.as_deref())
     }
 
     pub fn lsp(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve("lsp", &self.settings.lsp, LSP_ENV)
+        resolve(Tool::Lsp, self.settings.lsp.as_deref())
     }
 
     /// `(tool, path, exists)` rows for `--check-config`.
-    fn report(&self) -> [(&'static str, PathBuf, bool); 4] {
-        let rows = [
-            ("compiler", self.settings.compiler.as_deref()),
-            ("runner", self.settings.runner.as_deref()),
-            ("grin", self.settings.grin.as_deref()),
-            ("lsp", self.settings.lsp.as_deref()),
-        ];
-        rows.map(|(tool, value)| {
-            let value = value.unwrap_or_default();
+    fn report(&self) -> [(Tool, PathBuf, bool); 4] {
+        Tool::ALL.map(|tool| {
+            let value = tool.value(&self.settings).unwrap_or_default();
             let path = PathBuf::from(value);
             let exists = !value.is_empty() && path.exists();
             (tool, path, exists)
@@ -122,18 +160,32 @@ impl LocalConfig {
     }
 }
 
+/// The user config directory: `$XDG_CONFIG_HOME/isma-ui-rs`, else
+/// `~/.config/isma-ui-rs`, else `./isma-ui-rs`. The Avalonia reference keeps
+/// `~/.config/isma/preferences.json`; this app writes its own directory so
+/// the two never clobber each other.
+fn user_config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("isma-ui-rs")
+}
+
+/// The preferences file: session restore state (open paths, window bounds).
+pub fn preferences_path() -> PathBuf {
+    user_config_dir().join("preferences.json")
+}
+
 /// Source files in precedence order: base then local override, each from the
 /// working directory and the user config directory, explicit path last.
 fn config_files(explicit: Option<&Path>) -> Vec<PathBuf> {
-    let user = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let user = user_config_dir();
     let mut files = vec![
         PathBuf::from("isma.toml"),
         PathBuf::from("isma.local.toml"),
-        user.join("isma-ui-rs").join("isma.toml"),
-        user.join("isma-ui-rs").join("isma.local.toml"),
+        user.join("isma.toml"),
+        user.join("isma.local.toml"),
     ];
     if let Some(path) = explicit {
         files.push(path.to_path_buf());
@@ -142,17 +194,12 @@ fn config_files(explicit: Option<&Path>) -> Vec<PathBuf> {
     files
 }
 
-fn resolve(
-    tool: &'static str,
-    value: &Option<String>,
-    env_var: &'static str,
-) -> Result<CliLauncher, ToolConfigError> {
+fn resolve(tool: Tool, value: Option<&str>) -> Result<CliLauncher, ToolConfigError> {
     value
-        .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| CliLauncher::with_path(tool, value.to_owned()))
-        .ok_or_else(|| ToolConfigError::new(tool, env_var))
+        .map(|value| CliLauncher::with_path(value.to_owned()))
+        .ok_or_else(|| ToolConfigError::new(tool.name(), tool.env_var()))
 }
 
 /// Prints the resolution report; returns the process exit code: 0 when
@@ -160,29 +207,21 @@ fn resolve(
 pub fn print_report(config: &LocalConfig) -> i32 {
     let mut missing = false;
     for (tool, path, exists) in config.report() {
+        let name = tool.name();
         if path.to_string_lossy().is_empty() {
             println!(
-                "{tool}: MISSING (set the {tool} key or {ENV});",
-                ENV = env_of(tool)
+                "{name}: MISSING (set the {name} key or {ENV});",
+                ENV = tool.env_var()
             );
             missing = true;
         } else if exists {
-            println!("{tool}: {}", path.display());
+            println!("{name}: {}", path.display());
         } else {
-            println!("{tool}: {} NOT FOUND", path.display());
+            println!("{name}: {} NOT FOUND", path.display());
             missing = true;
         }
     }
     i32::from(missing)
-}
-
-fn env_of(tool: &str) -> &'static str {
-    match tool {
-        "compiler" => COMPILER_ENV,
-        "runner" => RUNNER_ENV,
-        "grin" => GRIN_ENV,
-        _ => LSP_ENV,
-    }
 }
 
 #[cfg(test)]

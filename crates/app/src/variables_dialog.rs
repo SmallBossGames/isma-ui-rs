@@ -7,7 +7,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::component::{
-    WindowExt,
+    IndexPath, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     dialog::DialogFooter,
@@ -20,6 +20,13 @@ use gpui_kit::component::{
 use gpui_kit::{App, FontWeight, IntoElement, ParentElement, WeakEntity, Window, prelude::*, px};
 
 use crate::shell::ShellView;
+
+/// Column preselected as the X axis when the result file has one.
+const DEFAULT_X_AXIS: &str = "TIME";
+/// Dialog width.
+const DIALOG_WIDTH: Pixels = px(420.0);
+/// Maximum height of the Y-axis list.
+const Y_LIST_MAX_HEIGHT: Pixels = px(220.0);
 
 /// The user's pick over one result file's columns. The X axis lives in the
 /// [`SelectState`] owned by the dialog; this entity tracks the Y selection
@@ -63,6 +70,16 @@ impl VariablesSelection {
     }
 }
 
+/// The handles the dialog's closures run on; each closure clones the ones it
+/// needs, so the chain of per-purpose clones collapses into one struct.
+#[derive(Clone)]
+struct DialogHandles {
+    selection: Entity<VariablesSelection>,
+    x_state: Entity<SelectState<Vec<String>>>,
+    shell: WeakEntity<ShellView>,
+    file: PathBuf,
+}
+
 /// Opens the dialog over `window`. `shell` receives the launch callback once
 /// the user confirms; the caller owns `file` and `columns`.
 pub fn open(
@@ -75,7 +92,7 @@ pub fn open(
     let selection = cx.new(|_| VariablesSelection::new(columns.clone()));
     let default_row = columns
         .iter()
-        .position(|column| column == "TIME")
+        .position(|column| column == DEFAULT_X_AXIS)
         .unwrap_or_default();
     let x_state = cx.new(|cx| {
         SelectState::new(
@@ -93,12 +110,6 @@ pub fn open(
     let shell_for_ok = shell.clone();
     let file_for_ok = file.clone();
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let selection_for_dialog = selection_for_dialog.clone();
-        let x_state_for_dialog = x_state_for_dialog.clone();
-        let selection_for_ok = selection_for_ok.clone();
-        let x_state_for_ok = x_state_for_ok.clone();
-        let shell_for_ok = shell_for_ok.clone();
-        let file_for_ok = file_for_ok.clone();
         alert
             .confirm()
             .title("Select Variables for Chart")
@@ -157,13 +168,15 @@ pub fn open(
                         ),
                     )
             })
-            .footer(
+            .footer({
+                let DialogHandles {
+                    selection,
+                    x_state,
+                    shell,
+                    file,
+                } = handles.clone();
                 DialogFooter::new()
                     .child({
-                        let x_state = x_state_for_ok.clone();
-                        let selection = selection_for_ok.clone();
-                        let shell = shell_for_ok.clone();
-                        let file = file_for_ok.clone();
                         Button::new("variables-ok").label("OK").primary().on_click(
                             move |_event, window, cx| {
                                 let Some(x_axis) = x_state.read(cx).selected_value().cloned()
@@ -187,8 +200,8 @@ pub fn open(
                                 window.close_dialog(cx);
                             },
                         )
-                    }),
-            )
+                    })
+            })
     });
 }
 
@@ -202,8 +215,11 @@ mod tests {
 
     #[test]
     fn selection_tracks_toggles_and_bulk_operations() {
-        let mut selection =
-            VariablesSelection::new(vec!["TIME".to_string(), "x".to_string(), "y".to_string()]);
+        let mut selection = VariablesSelection::new(vec![
+            DEFAULT_X_AXIS.to_string(),
+            "x".to_string(),
+            "y".to_string(),
+        ]);
         assert!(selection.y_axes().is_empty());
         selection.toggle("x", true);
         selection.toggle("y", true);

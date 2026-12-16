@@ -9,8 +9,9 @@ use gpui_kit::component::{
     ActiveTheme, Theme, h_flex, label::Label, scroll::ScrollableElement, v_flex,
 };
 use gpui_kit::{
-    Context, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
-    KeyDownEvent, Pixels, Render, StyledText, TextRun, WeakEntity, hsla, prelude::*, px,
+    AnyElement, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveText,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, StyledText, TextRun, WeakEntity,
+    Window, font, hsla, prelude::*, px,
 };
 use isma_domain::external::lsp::{LspClient, Token};
 
@@ -44,18 +45,42 @@ const KEYWORDS: &[&str] = &[
     "while",
 ];
 
-/// One colored span of a line, in byte offsets.
-struct Span {
-    range: Range<usize>,
+/// The style a span paints with.
+#[derive(Copy, Clone, PartialEq)]
+struct SpanStyle {
     color: Hsla,
     bold: bool,
     italic: bool,
 }
 
-/// Layout constants shared by every rendered editor line.
+/// One colored span of a line, in byte offsets.
+struct Span {
+    range: Range<usize>,
+    style: SpanStyle,
+}
+
+/// Caret bar width.
+const CARET_WIDTH: Pixels = px(2.0);
+/// Line-number gutter width.
+const GUTTER_WIDTH: Pixels = px(40.0);
+/// Row height as a multiple of the font size.
+const LINE_HEIGHT_FACTOR: f32 = 1.5;
+/// Monospace advance fallback when measurement fails.
+const CHAR_ADV_FALLBACK: Pixels = px(9.0);
+
+/// Layout shared by every rendered editor line; the fonts are resolved once
+/// per render, so no line re-derives them.
 struct LineLayout<'a> {
     line_h: Pixels,
     char_adv: Pixels,
+    /// Monospace font for default token text.
+    plain: Font,
+    /// Bold variant for keywords.
+    bold: Font,
+    /// Italic variant for comments.
+    italic: Font,
+    /// Font family of the line-number gutter.
+    gutter: SharedString,
     theme: &'a Theme,
 }
 
@@ -71,6 +96,8 @@ struct SyntaxPalette {
     comment: Hsla,
     string: Hsla,
     state: Hsla,
+    /// Default text color for tokens outside the legend.
+    default: Hsla,
 }
 
 impl SyntaxPalette {
@@ -86,6 +113,7 @@ impl SyntaxPalette {
                 comment: theme.colors.muted_foreground,
                 string: hsla(146.0 / 360.0, 0.45, 0.55, 1.0),
                 state: hsla(16.0 / 360.0, 0.9, 0.6, 1.0),
+                default: theme.colors.foreground,
             }
         } else {
             Self {
@@ -94,6 +122,7 @@ impl SyntaxPalette {
                 comment: theme.colors.muted_foreground,
                 string: hsla(146.0 / 360.0, 0.5, 0.36, 1.0),
                 state: hsla(16.0 / 360.0, 1.0, 0.5, 1.0),
+                default: theme.colors.foreground,
             }
         }
     }
@@ -167,7 +196,7 @@ impl TextView {
 
     /// Colored spans for `index` from the server tokens, or `None` when the
     /// document has no (yet) applied response.
-    fn server_spans(&self, index: usize, line: &str, theme: &Theme) -> Option<Vec<Span>> {
+    fn server_spans(&self, index: usize, line: &str, palette: &SyntaxPalette) -> Option<Vec<Span>> {
         if self.server_tokens.is_empty() {
             return None;
         }
@@ -176,20 +205,11 @@ impl TextView {
             .iter()
             .filter(|token| token.line as usize == index)
             .map(|token| {
-                let byte = |column: usize| {
-                    line.char_indices()
-                        .nth(column)
-                        .map(|(byte, _)| byte)
-                        .unwrap_or(line.len())
-                };
-                let start = byte(token.start_char.max(0) as usize);
-                let end = byte((token.start_char + token.length).max(0) as usize);
-                let (color, bold, italic) = Self::style_for(&token.token_type, theme);
+                let start = Self::byte_at(line, token.start_char.max(0) as usize);
+                let end = Self::byte_at(line, (token.start_char + token.length).max(0) as usize);
                 Span {
                     range: start..end,
-                    color,
-                    bold,
-                    italic,
+                    style: Self::style_for(&token.token_type, palette),
                 }
             })
             .filter(|span| span.range.start < span.range.end)
@@ -208,16 +228,31 @@ impl TextView {
 
     /// Style of one server token; the legend only carries `keyword`,
     /// `comment` and `number`, anything else stays default text.
-    fn style_for(token_type: &str, theme: &Theme) -> (Hsla, bool, bool) {
-        let palette = SyntaxPalette::from_theme(theme);
+    fn style_for(token_type: &str, palette: &SyntaxPalette) -> SpanStyle {
         if token_type.contains("comment") {
-            (palette.comment, false, true)
+            SpanStyle {
+                color: palette.comment,
+                bold: false,
+                italic: true,
+            }
         } else if token_type.contains("number") || token_type.contains("literal") {
-            (palette.number, false, false)
+            SpanStyle {
+                color: palette.number,
+                bold: false,
+                italic: false,
+            }
         } else if token_type.contains("keyword") || token_type.contains("storage") {
-            (palette.keyword, true, false)
+            SpanStyle {
+                color: palette.keyword,
+                bold: true,
+                italic: false,
+            }
         } else {
-            (theme.colors.foreground, false, false)
+            SpanStyle {
+                color: palette.default,
+                bold: false,
+                italic: false,
+            }
         }
     }
 
@@ -246,13 +281,24 @@ impl TextView {
         self.caret = (line, column);
     }
 
+    /// Moves the caret to `(line, column)`, clamped into the buffer.
+    fn set_caret(&mut self, line: usize, column: usize) {
+        self.caret = (line, column);
+        self.clamp_caret();
+    }
+
+    /// After an edit: refresh server highlighting and repaint.
+    fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        self.request_tokens(cx);
+        cx.notify();
+    }
+
     pub fn insert_char(&mut self, ch: char, cx: &mut Context<Self>) {
         let (line, column) = self.caret;
         let byte = Self::byte_at(&self.lines[line], column);
         self.lines[line].insert(byte, ch);
         self.caret = (line, column + 1);
-        self.request_tokens(cx);
-        cx.notify();
+        self.finish_edit(cx);
     }
 
     pub fn backspace(&mut self, cx: &mut Context<Self>) {
@@ -268,8 +314,7 @@ impl TextView {
             self.lines[line - 1] = format!("{previous}{current}");
             self.caret = (line - 1, column);
         }
-        self.request_tokens(cx);
-        cx.notify();
+        self.finish_edit(cx);
     }
 
     pub fn delete(&mut self, cx: &mut Context<Self>) {
@@ -282,8 +327,7 @@ impl TextView {
             let next = self.lines.remove(line + 1);
             self.lines[line].push_str(&next);
         }
-        self.request_tokens(cx);
-        cx.notify();
+        self.finish_edit(cx);
     }
 
     pub fn enter(&mut self, cx: &mut Context<Self>) {
@@ -292,16 +336,14 @@ impl TextView {
         let tail = self.lines[line].split_off(byte);
         self.lines.insert(line + 1, tail);
         self.caret = (line + 1, 0);
-        self.request_tokens(cx);
-        cx.notify();
+        self.finish_edit(cx);
     }
 
     fn move_caret(&mut self, line: isize, column: isize) {
         let last = self.lines.len().saturating_sub(1) as isize;
         let line = (self.caret.0 as isize + line).clamp(0, last) as usize;
         let target = (self.caret.1 as isize + column).max(0) as usize;
-        self.caret = (line, target);
-        self.clamp_caret();
+        self.set_caret(line, target);
     }
 
     pub fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -325,8 +367,11 @@ impl TextView {
             "right" => self.move_caret(0, 1),
             "up" => self.move_caret(-1, 0),
             "down" => self.move_caret(1, 0),
-            "home" => self.caret.1 = 0,
-            "end" => self.caret.1 = self.line().chars().count(),
+            "home" => self.set_caret(self.caret.0, 0),
+            "end" => {
+                let column = self.line().chars().count();
+                self.set_caret(self.caret.0, column);
+            }
             _ => {}
         }
         cx.notify();
@@ -337,53 +382,62 @@ impl TextView {
     /// block comments, strings, numbers and the state name after `state`.
     #[cfg(test)]
     fn spans(line: &str, theme: &Theme) -> Vec<Span> {
-        Self::spans_with(line, theme, false)
+        Self::spans_with(line, theme, false).0
     }
 
-    /// Tokenizes the whole document; `in_block` carries the `/* ... */`
-    /// state across lines.
+    /// Tokenizes the whole document; the block-comment state each line ends
+    /// with carries over to the next.
     fn spans_doc(lines: &[String], theme: &Theme) -> Vec<Vec<Span>> {
         let mut in_block = false;
         lines
             .iter()
             .map(|line| {
-                let spans = Self::spans_with(line, theme, in_block);
-                in_block = Self::ends_in_block(line);
+                let (spans, ends_open) = Self::spans_with(line, theme, in_block);
+                in_block = ends_open;
                 spans
             })
             .collect()
     }
 
-    /// True when the line leaves a block comment open at its end.
-    fn ends_in_block(line: &str) -> bool {
-        let mut in_block = false;
-        let mut chars = line.char_indices().peekable();
-        while let Some((_, ch)) = chars.next() {
-            match (in_block, ch) {
-                (_, '/') if chars.peek().is_some_and(|(_, next)| *next == '*') => {
-                    in_block = true;
-                    chars.next();
-                }
-                (true, '*') if chars.peek().is_some_and(|(_, next)| *next == '/') => {
-                    in_block = false;
-                    chars.next();
-                }
-                _ => {}
-            }
+    /// End index (in `chars`) of the string opening at `index`: one past the
+    /// closing quote, or the line end when the string never closes. The
+    /// closing quote belongs to the string.
+    fn scan_string(chars: &[(usize, char)], index: usize) -> usize {
+        let closing = chars[index + 1..]
+            .iter()
+            .position(|(_, next)| *next == '"')
+            .map(|offset| index + 2 + offset);
+        closing.unwrap_or(chars.len())
+    }
+
+    /// End index (in `chars`) of the number opening at `index`.
+    fn scan_number(chars: &[(usize, char)], index: usize) -> usize {
+        let mut end = index + 1;
+        while end < chars.len() && (chars[end].1.is_ascii_alphanumeric() || chars[end].1 == '.') {
+            end += 1;
         }
-        in_block
+        end
+    }
+
+    /// End index (in `chars`) of the word opening at `index`.
+    fn scan_word(chars: &[(usize, char)], index: usize) -> usize {
+        let mut end = index + 1;
+        while end < chars.len() && (chars[end].1.is_alphanumeric() || chars[end].1 == '_') {
+            end += 1;
+        }
+        end
     }
 
     /// One-line tokenizer; `in_block` is true while a block comment opened on
-    /// an earlier line is still open.
-    fn spans_with(line: &str, theme: &Theme, mut in_block: bool) -> Vec<Span> {
+    /// an earlier line is still open. Returns the spans plus whether the line
+    /// leaves a block comment open at its end.
+    fn spans_with(line: &str, theme: &Theme, mut in_block: bool) -> (Vec<Span>, bool) {
         let palette = SyntaxPalette::from_theme(theme);
-        let keyword = palette.keyword;
-        let number = palette.number;
-        let comment = palette.comment;
-        let string = palette.string;
-        let state = palette.state;
         let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let end_byte = |end: usize| match chars.get(end) {
+            Some((byte, _)) => *byte,
+            None => line.len(),
+        };
         let mut spans = Vec::new();
         let mut index = 0;
         let mut after_state = false;
@@ -392,10 +446,6 @@ impl TextView {
         let mut block_start = 0;
         while index < chars.len() {
             let (byte, ch) = chars[index];
-            let end_byte = |end: usize| match chars.get(end) {
-                Some((byte, _)) => *byte,
-                None => line.len(),
-            };
             if in_block {
                 // Inside `/* ... */`: the line is comment until the
                 // terminator, then normal tokenizing resumes.
@@ -405,9 +455,11 @@ impl TextView {
                     Some(i) => {
                         spans.push(Span {
                             range: block_start..end_byte(i + 2),
-                            color: comment,
-                            bold: false,
-                            italic: true,
+                            style: SpanStyle {
+                                color: palette.comment,
+                                bold: false,
+                                italic: true,
+                            },
                         });
                         in_block = false;
                         index = i + 2;
@@ -415,9 +467,11 @@ impl TextView {
                     None => {
                         spans.push(Span {
                             range: block_start..line.len(),
-                            color: comment,
-                            bold: false,
-                            italic: true,
+                            style: SpanStyle {
+                                color: palette.comment,
+                                bold: false,
+                                italic: true,
+                            },
                         });
                         break;
                     }
@@ -427,9 +481,11 @@ impl TextView {
             if ch == '/' && chars.get(index + 1).is_some_and(|(_, next)| *next == '/') {
                 spans.push(Span {
                     range: byte..line.len(),
-                    color: comment,
-                    bold: false,
-                    italic: true,
+                    style: SpanStyle {
+                        color: palette.comment,
+                        bold: false,
+                        italic: true,
+                    },
                 });
                 break;
             }
@@ -441,17 +497,14 @@ impl TextView {
                 continue;
             }
             if ch == '"' {
-                let closing = chars[index + 1..]
-                    .iter()
-                    .position(|(_, next)| *next == '"')
-                    .map(|offset| index + 2 + offset);
-                // The closing quote belongs to the string.
-                let end = closing.unwrap_or(chars.len());
+                let end = Self::scan_string(&chars, index);
                 spans.push(Span {
                     range: byte..end_byte(end),
-                    color: string,
-                    bold: false,
-                    italic: false,
+                    style: SpanStyle {
+                        color: palette.string,
+                        bold: false,
+                        italic: false,
+                    },
                 });
                 index = end;
                 continue;
@@ -462,43 +515,41 @@ impl TextView {
                         .get(index + 1)
                         .is_some_and(|(_, next)| next.is_ascii_digit()))
             {
-                let mut end = index + 1;
-                while end < chars.len()
-                    && (chars[end].1.is_ascii_alphanumeric() || chars[end].1 == '.')
-                {
-                    end += 1;
-                }
+                let end = Self::scan_number(&chars, index);
                 spans.push(Span {
                     range: byte..end_byte(end),
-                    color: number,
-                    bold: false,
-                    italic: false,
+                    style: SpanStyle {
+                        color: palette.number,
+                        bold: false,
+                        italic: false,
+                    },
                 });
                 after_state = false;
                 index = end;
                 continue;
             }
             if ch.is_alphabetic() || ch == '_' {
-                let mut end = index + 1;
-                while end < chars.len() && (chars[end].1.is_alphanumeric() || chars[end].1 == '_') {
-                    end += 1;
-                }
+                let end = Self::scan_word(&chars, index);
                 let word: String = chars[index..end].iter().map(|(_, ch)| *ch).collect();
                 if KEYWORDS.contains(&word.as_str()) {
                     spans.push(Span {
                         range: byte..end_byte(end),
-                        color: keyword,
-                        bold: true,
-                        italic: false,
+                        style: SpanStyle {
+                            color: palette.keyword,
+                            bold: true,
+                            italic: false,
+                        },
                     });
                     after_state = word == "state";
                 } else if after_state {
                     // The identifier naming a state (`state Main ...`).
                     spans.push(Span {
                         range: byte..end_byte(end),
-                        color: state,
-                        bold: false,
-                        italic: false,
+                        style: SpanStyle {
+                            color: palette.state,
+                            bold: false,
+                            italic: false,
+                        },
                     });
                     after_state = false;
                 }
@@ -507,14 +558,13 @@ impl TextView {
             }
             index += 1;
         }
-        spans
+        (spans, in_block)
     }
 
     /// Moves the caret to the clicked position; the editor keeps focus so the
     /// bar stays visible while clicking around.
     fn place_caret(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
-        self.caret = (row, column);
-        self.clamp_caret();
+        self.set_caret(row, column);
         cx.notify();
     }
 
@@ -526,12 +576,17 @@ impl TextView {
         if line.is_empty() {
             return Vec::new();
         }
-        let mut styles = vec![(theme.colors.foreground, false, false); line.len()];
+        let mut styles = vec![
+            SpanStyle {
+                color: theme.colors.foreground,
+                bold: false,
+                italic: false,
+            };
+            line.len()
+        ];
         for span in local.iter().chain(server.iter()) {
-            for (byte, slot) in styles.iter_mut().enumerate() {
-                if span.range.contains(&byte) {
-                    *slot = (span.color, span.bold, span.italic);
-                }
+            for slot in styles[span.range.clone()].iter_mut() {
+                *slot = span.style;
             }
         }
         let mut out: Vec<Span> = Vec::new();
@@ -541,9 +596,7 @@ impl TextView {
             if *style != current {
                 out.push(Span {
                     range: start..byte,
-                    color: current.0,
-                    bold: current.1,
-                    italic: current.2,
+                    style: current,
                 });
                 start = byte;
                 current = *style;
@@ -551,31 +604,17 @@ impl TextView {
         }
         out.push(Span {
             range: start..line.len(),
-            color: current.0,
-            bold: current.1,
-            italic: current.2,
+            style: current,
         });
         out
     }
 
     /// Styled runs covering `line`: one run per token span plus default runs
     /// for the gaps, so every byte carries the monospace font.
-    fn runs_for_line(line: &str, spans: &[Span], theme: &Theme) -> Vec<TextRun> {
-        let family = theme.mono_font_family.clone();
-        let plain = gpui_kit::font(family.clone());
-        let bold = {
-            let mut font = plain.clone();
-            font.weight = FontWeight::BOLD;
-            font
-        };
-        let italic = {
-            let mut font = plain.clone();
-            font.style = FontStyle::Italic;
-            font
-        };
+    fn runs_for_line(line: &str, spans: &[Span], layout: &LineLayout<'_>) -> Vec<TextRun> {
         let mut runs = Vec::new();
         let mut cursor = 0;
-        let push = |runs: &mut Vec<TextRun>, len: usize, font: Font, color: Hsla| {
+        let mut push = |len: usize, font: Font, color: Hsla| {
             if len > 0 {
                 runs.push(TextRun {
                     len,
@@ -589,31 +628,24 @@ impl TextView {
         };
         for span in spans {
             push(
-                &mut runs,
                 span.range.start - cursor,
-                plain.clone(),
-                theme.colors.foreground,
+                layout.plain.clone(),
+                layout.theme.colors.foreground,
             );
-            let font = if span.bold {
-                bold.clone()
-            } else if span.italic {
-                italic.clone()
+            let font = if span.style.bold {
+                layout.bold.clone()
+            } else if span.style.italic {
+                layout.italic.clone()
             } else {
-                plain.clone()
+                layout.plain.clone()
             };
-            push(
-                &mut runs,
-                span.range.end - span.range.start,
-                font,
-                span.color,
-            );
+            push(span.range.end - span.range.start, font, span.style.color);
             cursor = span.range.end;
         }
         push(
-            &mut runs,
             line.len() - cursor,
-            plain,
-            theme.colors.foreground,
+            layout.plain.clone(),
+            layout.theme.colors.foreground,
         );
         runs
     }
@@ -630,9 +662,8 @@ impl TextView {
         show_caret: bool,
         layout: &LineLayout<'_>,
         weak: &WeakEntity<Self>,
-    ) -> gpui_kit::AnyElement {
+    ) -> AnyElement {
         let theme = layout.theme;
-        let font = theme.mono_font_family.clone();
         let caret_on = show_caret && self.caret.0 == index;
         let char_count = line.chars().count();
         // One range per character plus one for the position past the end, so
@@ -641,7 +672,7 @@ impl TextView {
         let click = weak.clone();
         let text = InteractiveText::new(
             ("editor-line", index),
-            StyledText::new(line.to_string()).with_runs(Self::runs_for_line(line, spans, theme)),
+            StyledText::new(line.to_string()).with_runs(Self::runs_for_line(line, spans, layout)),
         )
         .on_click(ranges, move |column: usize, window, cx| {
             let _ = click.update(cx, |view, cx| {
@@ -663,7 +694,7 @@ impl TextView {
                     .left(left)
                     .top_0()
                     .bottom_0()
-                    .w(px(2.0))
+                    .w(CARET_WIDTH)
                     .bg(theme.colors.caret),
             );
         }
@@ -674,12 +705,12 @@ impl TextView {
             .items_center()
             .child(
                 Label::new((index + 1).to_string())
-                    .w(px(40.0))
+                    .w(GUTTER_WIDTH)
                     .pr_2()
                     .text_right()
                     .text_sm()
                     .text_color(theme.colors.muted_foreground)
-                    .font_family(font),
+                    .font_family(layout.gutter.clone()),
             )
             .child(content)
             .into_any_element()
@@ -687,11 +718,7 @@ impl TextView {
 }
 
 impl Render for TextView {
-    fn render(
-        &mut self,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // The caret is part of the editing surface: only the focused editor
         // shows it, like the reference's CodeArea.
@@ -700,23 +727,39 @@ impl Render for TextView {
         // content, and without an explicit height the row (and the caret)
         // collapses to zero.
         let font_px = window.text_style().font_size.to_pixels(window.rem_size());
-        let line_h = font_px * 1.5;
+        let line_h = font_px * LINE_HEIGHT_FACTOR;
         // Monospace advance of one character: places the caret bar without
-        // shifting the text.
+        // shifting the text. The fonts are resolved once here, not per line.
         let text_system = cx.text_system();
-        let mono_font = gpui_kit::font(theme.mono_font_family.clone());
+        let plain = font(theme.mono_font_family.clone());
         let char_adv = text_system
-            .advance(text_system.resolve_font(&mono_font), font_px, '0')
+            .advance(text_system.resolve_font(&plain), font_px, '0')
             .map(|size| size.width)
-            .unwrap_or(px(9.0));
+            .unwrap_or(CHAR_ADV_FALLBACK);
+        let bold = {
+            let mut bold = plain.clone();
+            bold.weight = FontWeight::BOLD;
+            bold
+        };
+        let italic = {
+            let mut italic = plain.clone();
+            italic.style = FontStyle::Italic;
+            italic
+        };
+        let gutter = theme.mono_font_family.clone();
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let weak_click = weak.clone();
         let weak_key = weak.clone();
         let layout = LineLayout {
             line_h,
             char_adv,
+            plain,
+            bold,
+            italic,
+            gutter,
             theme,
         };
+        let palette = SyntaxPalette::from_theme(theme);
         let local_spans = TextView::spans_doc(&self.lines, theme);
         v_flex()
             .id("text-editor")
@@ -733,7 +776,7 @@ impl Render for TextView {
                 let _ = weak_key.update(cx, |view, cx| view.handle_key(event, cx));
             })
             .children(self.lines.iter().enumerate().map(|(index, line)| {
-                let server = self.server_spans(index, line, theme);
+                let server = self.server_spans(index, line, &palette);
                 let spans = TextView::merge_spans(
                     line,
                     &local_spans[index],
@@ -832,11 +875,15 @@ mod tests {
             assert!(
                 spans
                     .iter()
-                    .any(|span| span.color == palette.keyword && span.bold)
+                    .any(|span| span.style.color == palette.keyword && span.style.bold)
             );
             // The chrome token `accent` is a pastel background color: using
             // it as text color made keywords invisible on the light theme.
-            assert!(!spans.iter().any(|span| span.color == theme.colors.accent));
+            assert!(
+                !spans
+                    .iter()
+                    .any(|span| span.style.color == theme.colors.accent)
+            );
         });
     }
 
@@ -847,37 +894,35 @@ mod tests {
             let theme = cx.theme();
             let palette = SyntaxPalette::from_theme(theme);
             let spans = TextView::spans("const b = 7;", theme);
+            assert!(spans.iter().any(|span| span.range == (0..5)
+                && span.style.color == palette.keyword
+                && span.style.bold));
             assert!(
                 spans
                     .iter()
-                    .any(|span| span.range == (0..5) && span.color == palette.keyword && span.bold)
-            );
-            assert!(
-                spans
-                    .iter()
-                    .any(|span| span.range == (10..11) && span.color == palette.number)
+                    .any(|span| span.range == (10..11) && span.style.color == palette.number)
             );
             // Numbers used to paint with `button_warning`, a pastel button
             // background: near-invisible as text on the light theme.
             assert!(
                 !spans
                     .iter()
-                    .any(|span| span.color == theme.colors.button_warning)
+                    .any(|span| span.style.color == theme.colors.button_warning)
             );
             let comment = TextView::spans("// line comment", theme);
             assert_eq!(comment.len(), 1);
-            assert_eq!(comment[0].color, palette.comment);
-            assert!(comment[0].italic);
+            assert_eq!(comment[0].style.color, palette.comment);
+            assert!(comment[0].style.italic);
             // Strings paint with the reference's string color (Avalonia's
             // `LISMA.xshd` `#2E8B57`), identifiers that follow `state` with
             // the state color; anything else stays default text.
             let spans = TextView::spans("\"hello world\" Main", theme);
             assert_eq!(spans.len(), 1);
-            assert_eq!(spans[0].color, palette.string);
+            assert_eq!(spans[0].style.color, palette.string);
             let spans = TextView::spans("state Main", theme);
             assert_eq!(spans.len(), 2);
-            assert_eq!(spans[0].color, palette.keyword);
-            assert_eq!(spans[1].color, palette.state);
+            assert_eq!(spans[0].style.color, palette.keyword);
+            assert_eq!(spans[1].style.color, palette.state);
         });
     }
 
@@ -895,12 +940,12 @@ mod tests {
             // The opening line is entirely comment.
             assert_eq!(spans[0].len(), 1);
             assert_eq!(spans[0][0].range, 0..lines[0].len());
-            assert_eq!(spans[0][0].color, palette.comment);
+            assert_eq!(spans[0][0].style.color, palette.comment);
             // The continuation stays comment through `*/`, then tokenizes.
             assert_eq!(spans[1].len(), 3);
-            assert_eq!(spans[1][0].color, palette.comment);
-            assert_eq!(spans[1][1].color, palette.keyword);
-            assert_eq!(spans[1][2].color, palette.number);
+            assert_eq!(spans[1][0].style.color, palette.comment);
+            assert_eq!(spans[1][1].style.color, palette.keyword);
+            assert_eq!(spans[1][2].style.color, palette.number);
         });
     }
 
@@ -916,26 +961,26 @@ mod tests {
             let local = TextView::spans(line, theme);
             let server = vec![Span {
                 range: 0..1,
-                color: palette.keyword,
-                bold: true,
-                italic: false,
+                style: SpanStyle {
+                    color: palette.keyword,
+                    bold: true,
+                    italic: false,
+                },
             }];
             let merged = TextView::merge_spans(line, &local, &server, theme);
             // The server's claim on byte 0 wins over the string span.
             assert_eq!(merged[0].range, 0..1);
-            assert_eq!(merged[0].color, palette.keyword);
+            assert_eq!(merged[0].style.color, palette.keyword);
             // The rest of the string keeps the local string color.
             assert!(
                 merged
                     .iter()
-                    .any(|span| span.range == (1..5) && span.color == palette.string)
+                    .any(|span| span.range == (1..5) && span.style.color == palette.string)
             );
             // Bytes the server never mentions keep their local keyword color.
-            assert!(
-                merged.iter().any(|span| span.range == (6..11)
-                    && span.color == palette.keyword
-                    && span.bold)
-            );
+            assert!(merged.iter().any(|span| span.range == (6..11)
+                && span.style.color == palette.keyword
+                && span.style.bold));
         });
     }
 
@@ -1068,26 +1113,26 @@ mod lsp_tests {
             let palette = SyntaxPalette::from_theme(theme);
             (
                 editor
-                    .server_spans(0, editor.lines[0].as_str(), theme)
+                    .server_spans(0, editor.lines[0].as_str(), &palette)
                     .unwrap(),
                 editor
-                    .server_spans(1, editor.lines[1].as_str(), theme)
+                    .server_spans(1, editor.lines[1].as_str(), &palette)
                     .unwrap(),
                 editor
-                    .server_spans(2, editor.lines[2].as_str(), theme)
+                    .server_spans(2, editor.lines[2].as_str(), &palette)
                     .unwrap(),
                 palette,
             )
         });
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].range, 0..3);
-        assert_eq!(first[0].color, palette.keyword);
-        assert!(first[0].bold);
+        assert_eq!(first[0].style.color, palette.keyword);
+        assert!(first[0].style.bold);
         assert_eq!(first[1].range, 8..9);
-        assert_eq!(first[1].color, palette.number);
+        assert_eq!(first[1].style.color, palette.number);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].range, 0..5);
-        assert_eq!(second[0].color, palette.keyword);
+        assert_eq!(second[0].style.color, palette.keyword);
         // A line without tokens still paints from the (empty) server answer
         // instead of falling back to the local tokenizer mid-document.
         assert!(middle.is_empty());

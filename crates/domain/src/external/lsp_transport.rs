@@ -7,7 +7,6 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -19,11 +18,7 @@ use std::{
 #[cfg(test)]
 use serde_json::{Value, json};
 
-use super::active::send_signal;
-
-/// The grace period before hard-killing an unresponsive server, mirroring
-/// the reference's `CliProcess` two-second grace.
-const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+use super::launcher::terminate_child;
 
 /// A bidirectional JSON-RPC message stream. One reader and one writer side
 /// per transport; implementations must be safe to share across threads.
@@ -148,16 +143,7 @@ impl LspTransport for ProcessTransport {
         let Some(child) = child.as_mut() else {
             return;
         };
-        send_signal(self.pid, "TERM");
-        let deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child(child, self.pid);
     }
 }
 

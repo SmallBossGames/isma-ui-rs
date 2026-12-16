@@ -45,13 +45,14 @@ pub struct CachedSimulationResult {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompileResult {
+    /// Local path of the compiled `.class` model; the empty-string sentinel
+    /// means the compilation failed and only [`Self::errors`] carries the
+    /// outcome.
     pub model_id: String,
     pub errors: Vec<CompilationError>,
-    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ValidationResult {
     pub errors: Vec<CompilationError>,
-    pub warnings: Vec<String>,
 }

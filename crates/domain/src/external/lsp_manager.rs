@@ -23,10 +23,6 @@ impl LspProcessManager {
         }
     }
 
-    pub fn launcher(&self) -> &CliLauncher {
-        &self.launcher
-    }
-
     /// Starts the server once; later calls return the shared transport.
     pub fn start(&self) -> io::Result<Arc<dyn LspTransport>> {
         let mut transport = self.transport.lock().expect("transport lock");
@@ -66,13 +62,13 @@ mod tests {
         fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let manager = LspProcessManager::new(CliLauncher::with_path("isma-lsp", &script));
+        let manager = LspProcessManager::new(CliLauncher::with_path(&script));
         let first = manager.start().unwrap();
         let second = manager.start().unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         manager.stop();
 
-        let missing = LspProcessManager::new(CliLauncher::with_path("isma-lsp", dir.join("gone")));
+        let missing = LspProcessManager::new(CliLauncher::with_path(dir.join("gone")));
         assert!(matches!(
             missing.start(),
             Err(error) if error.kind() == io::ErrorKind::NotFound

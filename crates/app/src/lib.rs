@@ -5,13 +5,12 @@ mod actions;
 mod blueprint_canvas;
 mod config;
 mod editor;
-mod prefs;
 mod settings_panel;
 mod shell;
 mod state;
 mod variables_dialog;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Duration};
 
 use gpui_kit::{
     App, AppContext, Bounds, Pixels, Result, SharedString, Size, TitlebarOptions, WindowBounds,
@@ -20,9 +19,15 @@ use gpui_kit::{
 use isma_domain::{external::facade::SimulationServerFacade, preferences::Preferences};
 use shell::ShellView;
 
-/// Scaffold geometry; tuned once window preferences are ported.
+/// Fallback window geometry; stored window preferences (bounds, maximized)
+/// take precedence when present.
 const WINDOW_SIZE: Size<Pixels> = size(px(1280.0), px(800.0));
 const WINDOW_MIN_SIZE: Size<Pixels> = size(px(960.0), px(600.0));
+
+/// Work-dir entries older than this are pruned at startup: the work dir is
+/// a per-run cache, and entries from earlier sessions are unreachable from
+/// the UI yet used to fill tmpfs /tmp until runs started failing mid-stream.
+const WORK_DIR_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Starts the ISMA UI application: initializes gpui-kit, registers commands,
 /// opens the main window and runs the event loop until it closes.
@@ -32,10 +37,7 @@ pub fn run() {
     if cli.check_config {
         std::process::exit(config::print_report(&local));
     }
-    // The work dir is a per-run cache; entries from earlier sessions are
-    // unreachable from the UI and used to fill tmpfs /tmp until runs started
-    // failing mid-stream.
-    isma_domain::external::launcher::prune_work_dir(std::time::Duration::from_secs(24 * 60 * 60));
+    isma_domain::external::launcher::prune_work_dir(WORK_DIR_RETENTION);
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {
@@ -47,7 +49,7 @@ pub fn run() {
             actions::bind(cx);
             actions::set_menus(cx);
             let methods = load_methods(&local);
-            let preferences = Preferences::load(&crate::prefs::preferences_path());
+            let preferences = Preferences::load(&config::preferences_path());
             let session: Vec<std::path::PathBuf> = preferences
                 .default_files_preferences_model
                 .last_opened_project_path
@@ -55,19 +57,17 @@ pub fn run() {
                 .map(std::path::PathBuf::from)
                 .collect();
             // Files passed on the command line open on top of the session
-            // restore, like an editor invoked with paths.
-            let cli_paths: Vec<std::path::PathBuf> = std::env::args_os()
-                .skip(1)
-                .map(std::path::PathBuf::from)
-                .collect();
+            // restore, like an editor invoked with paths. `CliArgs::parse`
+            // owns the flag-vs-file rule: a `--`-prefixed argument is a flag.
+            let cli_files = cli.files;
             let opening = gpui_kit::open_window(window_options(cx, &preferences), cx, {
                 move |window, cx| {
                     let shell = cx
                         .new(move |cx| ShellView::new(methods.clone(), local.clone(), window, cx));
                     shell.update(cx, |shell, cx| {
                         shell.restore_session(&session, cx);
-                        if !cli_paths.is_empty() {
-                            shell.ingest_paths(&cli_paths, cx);
+                        if !cli_files.is_empty() {
+                            shell.ingest_paths(&cli_files, cx);
                         }
                     });
                     shell

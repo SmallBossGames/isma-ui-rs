@@ -12,13 +12,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::external::ToolError;
 use crate::external::active::ActiveSimulation;
 use crate::external::compiler::LismaCompilerCli;
 use crate::external::dtos::{
     CachedSimulationResult, CompilationOutcome, CompileResult, RunSimulationParams,
     ValidationResult,
 };
+use crate::external::errors::ToolError;
 use crate::external::launcher::{CliLauncher, unique_id, work_dir};
 use crate::external::runner::SimulationRunnerCli;
 use crate::models::SimulationProgress;
@@ -76,13 +76,11 @@ impl SimulationServerFacade {
                 Ok(CompileResult {
                     model_id: class_file.to_string_lossy().into_owned(),
                     errors: Vec::new(),
-                    warnings: Vec::new(),
                 })
             }
             CompilationOutcome::Failed { errors } => Ok(CompileResult {
                 model_id: String::new(),
                 errors,
-                warnings: Vec::new(),
             }),
         }
     }
@@ -90,10 +88,7 @@ impl SimulationServerFacade {
     /// Validates LISMA source without producing a compiled model.
     pub fn validate_model(&self, lisma_source_code: &str) -> Result<ValidationResult, ToolError> {
         let errors = self.compiler.validate(lisma_source_code)?;
-        Ok(ValidationResult {
-            errors,
-            warnings: Vec::new(),
-        })
+        Ok(ValidationResult { errors })
     }
 
     /// Starts a simulation run and returns its local simulation ID.
@@ -286,8 +281,8 @@ cat "__PAYLOAD__"
 
         (
             SimulationServerFacade::new(
-                CliLauncher::with_path("lisma-compiler-cli", compiler),
-                CliLauncher::with_path("simulation-runner-cli", runner),
+                CliLauncher::with_path(compiler),
+                CliLauncher::with_path(runner),
             ),
             args_log,
         )

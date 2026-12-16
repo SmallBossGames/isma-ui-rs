@@ -6,11 +6,7 @@
 //! on stdout. Validate mode (`--validate`) — exit 0 is clean, exit 1 puts
 //! diagnostic lines on stdout. Any other exit code is a tool failure.
 
-use std::{
-    io::{Read, Write},
-    process::Stdio,
-    thread,
-};
+use std::{io::Write, process::Stdio};
 
 use crate::external::dtos::{CompilationError, CompilationOutcome};
 use crate::external::launcher::CliLauncher;
@@ -25,7 +21,7 @@ struct ToolRun {
     stderr: String,
 }
 
-pub struct LismaCompilerCli {
+pub(crate) struct LismaCompilerCli {
     launcher: CliLauncher,
 }
 
@@ -111,7 +107,7 @@ fn parse_error_lines(stdout: &[u8]) -> Vec<CompilationError> {
 
 /// Parses a `<row>:<col>:<message>` diagnostic line. Row/col of -1 mean the
 /// error has no source position (Kotlin `parseErrorLine`).
-pub fn parse_error_line(line: &str) -> CompilationError {
+fn parse_error_line(line: &str) -> CompilationError {
     // `first <= 0` in the reference: no colon, or the line starts with one.
     let Some(first) = line.find(':').filter(|index| *index > 0) else {
         return CompilationError {
@@ -223,10 +219,11 @@ esac
 
     #[test]
     fn compile_and_validate_against_fake_cli() {
-        let launcher = CliLauncher::with_path(
-            TOOL_NAME,
-            crate::test_support::write_script("compiler-basic", "compiler.sh", COMPILER_SCRIPT),
-        );
+        let launcher = CliLauncher::with_path(crate::test_support::write_script(
+            "compiler-basic",
+            "compiler.sh",
+            COMPILER_SCRIPT,
+        ));
         let cli = LismaCompilerCli::new(launcher);
 
         match cli.compile("good lisma").unwrap() {
@@ -267,18 +264,15 @@ esac
 
     #[test]
     fn unexpected_exit_code_is_a_tool_failure() {
-        let launcher = CliLauncher::with_path(
-            TOOL_NAME,
-            crate::test_support::write_script(
-                "compiler-fail",
-                "compiler.sh",
-                r#"
+        let launcher = CliLauncher::with_path(crate::test_support::write_script(
+            "compiler-fail",
+            "compiler.sh",
+            r#"
 cat > /dev/null
 echo "compiler crashed" >&2
 exit 2
 "#,
-            ),
-        );
+        ));
         let cli = LismaCompilerCli::new(launcher);
         match cli.compile("whatever").unwrap_err() {
             ToolError::Cli(error) => {

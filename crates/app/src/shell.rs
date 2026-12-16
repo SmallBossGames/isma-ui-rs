@@ -31,8 +31,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement,
-    Pixels, WeakEntity, Window, div, prelude::*, px,
+    App, AsyncApp, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, Pixels,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
@@ -49,7 +49,6 @@ use isma_domain::{
 
 use crate::{
     actions::*,
-    prefs,
     settings_panel::SettingsPanel,
     state::{AppState, Project, Task, TaskStatus},
 };
@@ -71,13 +70,21 @@ enum Command {
     Open,
     Save,
     SaveAll,
-    Cut,
-    Copy,
-    Paste,
     Verify,
     StoreSettings,
     LoadSettings,
 }
+
+/// How often the run and verify loops poll for background events: 16 ms is
+/// one 60 Hz frame, frequent enough to feel live, cheap enough to idle.
+const RUN_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Structural layout: the fixed menu bar height, the settings panel width,
+/// and the scrollable ceilings of the error list and the tasks popover.
+const MENU_BAR_HEIGHT: Pixels = px(30.0);
+const SETTINGS_PANEL_WIDTH: Pixels = px(260.0);
+const ERROR_LIST_MAX_HEIGHT: Pixels = px(200.0);
+const TASKS_POPOVER_MAX_HEIGHT: Pixels = px(420.0);
 
 pub struct ShellView {
     state: Entity<AppState>,
@@ -85,8 +92,6 @@ pub struct ShellView {
     settings: Entity<SettingsPanel>,
     facade: Option<Arc<SimulationServerFacade>>,
     error_list_open: bool,
-    #[allow(dead_code)]
-    window: AnyWindowHandle,
     /// Last window geometry seen during render; persisted on exit.
     last_bounds: Option<Bounds<Pixels>>,
     last_maximized: bool,
@@ -132,7 +137,6 @@ impl ShellView {
             settings,
             facade,
             error_list_open: false,
-            window: window.window_handle(),
             last_bounds: Some(window.bounds()),
             last_maximized: window.is_maximized(),
             local_config,
@@ -182,22 +186,15 @@ impl ShellView {
 
     fn open(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
-            let receiver = cx.update(|app| {
-                app.prompt_for_paths(gpui_kit::PathPromptOptions {
-                    multiple: true,
-                    directories: false,
-                    files: true,
-                    prompt: None,
-                })
-            });
-            let resolved = Arc::new(AtomicBool::new(false));
-            watch_prompt_stall(&shell, &resolved, cx);
-            let (paths, failure) = prompt_paths_result(receiver.await);
-            resolved.store(true, Ordering::Release);
-            if let Some(message) = failure {
-                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
-            }
-            let Some(paths) = paths else { return };
+            let options = gpui_kit::PathPromptOptions {
+                multiple: true,
+                directories: false,
+                files: true,
+                prompt: None,
+            };
+            let Some(paths) = prompt_paths(&shell, options, cx).await else {
+                return;
+            };
             let _ = shell.update(cx, |shell, cx| shell.ingest_paths(&paths, cx));
         })
         .detach();
@@ -267,22 +264,15 @@ impl ShellView {
     fn save_as(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn(async move |shell, cx| {
-            let receiver = cx.update(|app| {
-                app.prompt_for_paths(gpui_kit::PathPromptOptions {
-                    multiple: false,
-                    directories: false,
-                    files: true,
-                    prompt: None,
-                })
-            });
-            let resolved = Arc::new(AtomicBool::new(false));
-            watch_prompt_stall(&shell, &resolved, cx);
-            let (paths, failure) = prompt_paths_result(receiver.await);
-            resolved.store(true, Ordering::Release);
-            if let Some(message) = failure {
-                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
-            }
-            let Some(mut paths) = paths else { return };
+            let options = gpui_kit::PathPromptOptions {
+                multiple: false,
+                directories: false,
+                files: true,
+                prompt: None,
+            };
+            let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
+                return;
+            };
             let Some(path) = paths.pop() else { return };
             state.update(cx, |state, cx| {
                 state.sync_editors(cx);
@@ -348,7 +338,7 @@ impl ShellView {
             .filter_map(|project| project.path.clone())
             .map(|path| path.to_string_lossy().to_string())
             .collect();
-        let preferences_path = prefs::preferences_path();
+        let preferences_path = crate::config::preferences_path();
         let mut preferences = Preferences::load(&preferences_path);
         preferences
             .default_files_preferences_model
@@ -385,9 +375,7 @@ impl ShellView {
                 if let Ok(outcome) = rx.try_recv() {
                     break outcome;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                cx.background_executor().timer(RUN_POLL_INTERVAL).await;
             };
             state.update(cx, |state, _| match outcome {
                 Ok(result) => {
@@ -439,120 +427,17 @@ impl ShellView {
         });
         let (event_tx, event_rx) = std::sync::mpsc::channel::<RunEvent>();
         std::thread::spawn(move || {
-            let compiled = match facade.compile_model(&model.full_text) {
-                Ok(result) if result.errors.is_empty() => result,
-                Ok(result) => {
-                    let _ = event_tx.send(RunEvent::CompileErrors(
-                        result
-                            .errors
-                            .iter()
-                            .map(|error| to_error_info(error, &model))
-                            .collect(),
-                    ));
-                    return;
-                }
-                Err(error) => {
-                    let _ = event_tx.send(RunEvent::Failed(error.to_string()));
-                    return;
-                }
-            };
-            let params = run_params(&parameters, compiled.model_id);
-            let simulation_id = match facade.run_simulation(&params) {
-                Ok(id) => id,
-                Err(error) => {
-                    let _ = event_tx.send(RunEvent::Failed(error.to_string()));
-                    return;
-                }
-            };
-            let _ = event_tx.send(RunEvent::Started(simulation_id));
-            let span = params.end_time - params.start_time;
-            let progress_tx = event_tx.clone();
-            facade.monitor_simulation(simulation_id, move |progress| {
-                let normalized = if span > 0.0 {
-                    ((progress.current_time - params.start_time) / span).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let _ = progress_tx.send(RunEvent::Progress(normalized as f32));
-            });
-            let started = Instant::now();
-            let details = format!(
-                "Cauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nTime: {} ms",
-                crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
-                crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
-                crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
-                parameters.integration_method_parameters.selected_method,
-                crate::settings_panel::format_number(
-                    parameters.integration_method_parameters.accuracy
-                ),
-                parameters.integration_method_parameters.is_stable_in_use,
-                started.elapsed().as_millis(),
-            );
-            let result = facade
-                .download_result_to_cache(simulation_id)
-                .map(|cached| (cached.file, cached.column_names, details))
-                .map_err(|error| error.to_string());
-            let _ = event_tx.send(RunEvent::Finished(result));
+            run_thread(facade, model, parameters, event_tx);
         });
         cx.spawn(async move |shell, cx| {
             loop {
                 let mut done = false;
                 while let Ok(event) = event_rx.try_recv() {
-                    match event {
-                        RunEvent::CompileErrors(errors) => {
-                            state.update(cx, |state, _| {
-                                state.errors = errors;
-                                state.is_running = false;
-                                state.status_text = "Compilation failed".to_string();
-                                finish_task(state, task_id, Err("Compilation failed".into()));
-                            });
-                            done = true;
-                        }
-                        RunEvent::Failed(message) => {
-                            state.update(cx, |state, _| {
-                                state.is_running = false;
-                                state.status_text = message.clone();
-                                finish_task(state, task_id, Err(message));
-                            });
-                            done = true;
-                        }
-                        RunEvent::Started(simulation_id) => {
-                            state.update(cx, |state, _| {
-                                state.tasks.push(Task {
-                                    id: task_id,
-                                    name: format!("Task #{task_id}"),
-                                    progress: 0.0,
-                                    simulation_id: Some(simulation_id),
-                                    status: TaskStatus::InProgress,
-                                    details_open: false,
-                                });
-                                state.status_text = "Running...".to_string();
-                            });
-                        }
-                        RunEvent::Progress(progress) => {
-                            state.update(cx, |state, _| {
-                                if let Some(task) =
-                                    state.tasks.iter_mut().find(|task| task.id == task_id)
-                                {
-                                    task.progress = progress;
-                                }
-                            });
-                        }
-                        RunEvent::Finished(result) => {
-                            let status_text = match &result {
-                                Ok(_) => format!("Task #{task_id} completed"),
-                                // The failure indicator in the status bar
-                                // owns the message; nothing stale may remain.
-                                Err(_) => String::new(),
-                            };
-                            state.update(cx, |state, _| {
-                                finish_task(state, task_id, result);
-                                state.is_running = false;
-                                state.status_text = status_text;
-                            });
-                            done = true;
-                        }
-                    }
+                    let mut finished = false;
+                    state.update(cx, |state, _| {
+                        finished = dispatch_run_event(state, task_id, event);
+                    });
+                    done |= finished;
                 }
                 if done {
                     // The final state change (progress cleared, status
@@ -562,9 +447,7 @@ impl ShellView {
                     break;
                 }
                 let _ = shell.update(cx, |_, cx| cx.notify());
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                cx.background_executor().timer(RUN_POLL_INTERVAL).await;
             }
         })
         .detach();
@@ -607,14 +490,15 @@ impl ShellView {
 
     fn completed_result(&self, task_id: usize, cx: &App) -> Option<(PathBuf, Vec<String>)> {
         self.state.read(cx).tasks.iter().find_map(|task| {
-            (task.id == task_id)
-                .then(|| match &task.status {
-                    TaskStatus::Completed {
-                        file, column_names, ..
-                    } => (file.clone(), column_names.clone()),
-                    _ => (PathBuf::new(), Vec::new()),
-                })
-                .filter(|(file, _)| !file.as_os_str().is_empty())
+            if task.id != task_id {
+                return None;
+            }
+            match &task.status {
+                TaskStatus::Completed {
+                    file, column_names, ..
+                } if !file.as_os_str().is_empty() => Some((file.clone(), column_names.clone())),
+                _ => None,
+            }
         })
     }
 
@@ -623,22 +507,15 @@ impl ShellView {
             return;
         };
         cx.spawn(async move |shell, cx| {
-            let receiver = cx.update(|app| {
-                app.prompt_for_paths(gpui_kit::PathPromptOptions {
-                    multiple: false,
-                    directories: false,
-                    files: true,
-                    prompt: None,
-                })
-            });
-            let resolved = Arc::new(AtomicBool::new(false));
-            watch_prompt_stall(&shell, &resolved, cx);
-            let (paths, failure) = prompt_paths_result(receiver.await);
-            resolved.store(true, Ordering::Release);
-            if let Some(message) = failure {
-                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
-            }
-            let Some(mut paths) = paths else { return };
+            let options = gpui_kit::PathPromptOptions {
+                multiple: false,
+                directories: false,
+                files: true,
+                prompt: None,
+            };
+            let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
+                return;
+            };
             let Some(path) = paths.pop() else { return };
             let written = export_csv(&file, &column_names, &path);
             let _ = shell.update(cx, |shell, cx| {
@@ -719,22 +596,15 @@ impl ShellView {
     fn store_settings(&mut self, cx: &mut Context<Self>) {
         let parameters = self.state.read(cx).parameters.clone();
         cx.spawn(async move |shell, cx| {
-            let receiver = cx.update(|app| {
-                app.prompt_for_paths(gpui_kit::PathPromptOptions {
-                    multiple: false,
-                    directories: false,
-                    files: true,
-                    prompt: None,
-                })
-            });
-            let resolved = Arc::new(AtomicBool::new(false));
-            watch_prompt_stall(&shell, &resolved, cx);
-            let (paths, failure) = prompt_paths_result(receiver.await);
-            resolved.store(true, Ordering::Release);
-            if let Some(message) = failure {
-                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
-            }
-            let Some(mut paths) = paths else { return };
+            let options = gpui_kit::PathPromptOptions {
+                multiple: false,
+                directories: false,
+                files: true,
+                prompt: None,
+            };
+            let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
+                return;
+            };
             let Some(path) = paths.pop() else { return };
             let stored = match serde_json::to_string_pretty(&parameters) {
                 Ok(text) => std::fs::write(&path, text).map_err(|error| error.to_string()),
@@ -756,22 +626,15 @@ impl ShellView {
     fn load_settings(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn(async move |shell, cx| {
-            let receiver = cx.update(|app| {
-                app.prompt_for_paths(gpui_kit::PathPromptOptions {
-                    multiple: false,
-                    directories: false,
-                    files: true,
-                    prompt: None,
-                })
-            });
-            let resolved = Arc::new(AtomicBool::new(false));
-            watch_prompt_stall(&shell, &resolved, cx);
-            let (paths, failure) = prompt_paths_result(receiver.await);
-            resolved.store(true, Ordering::Release);
-            if let Some(message) = failure {
-                let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
-            }
-            let Some(mut paths) = paths else { return };
+            let options = gpui_kit::PathPromptOptions {
+                multiple: false,
+                directories: false,
+                files: true,
+                prompt: None,
+            };
+            let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
+                return;
+            };
             let Some(path) = paths.pop() else { return };
             let text = match std::fs::read_to_string(path) {
                 Ok(text) => text,
@@ -801,7 +664,8 @@ impl ShellView {
         .detach();
     }
 
-    // Helpers.
+    // Helpers. The rule: free functions for pure data transforms; ShellView
+    // methods when they need `self.facade`, `cx.spawn` or `cx.notify`.
 
     /// The active project as LISMA source with code regions, for compiler
     /// diagnostics; text projects have no regions (fragment "Main").
@@ -845,7 +709,6 @@ impl ShellView {
                     Command::Open => this.open(cx),
                     Command::Save => this.save(cx),
                     Command::SaveAll => this.save_all(cx),
-                    Command::Cut | Command::Copy | Command::Paste => {}
                     Command::Verify => this.verify(cx),
                     Command::StoreSettings => this.store_settings(cx),
                     Command::LoadSettings => this.load_settings(cx),
@@ -853,6 +716,7 @@ impl ShellView {
             })
     }
 
+    /// The toolbar; every button dispatches the same action as its menu item.
     fn render_tool_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         Toolbar::new("tool-bar")
             .child(self.tool_button(
@@ -878,9 +742,6 @@ impl ShellView {
                 Command::SaveAll,
                 cx,
             ))
-            .child(self.tool_button("cut", IconName::Scissors, "Cut", Command::Cut, cx))
-            .child(self.tool_button("copy", IconName::Copy, "Copy", Command::Copy, cx))
-            .child(self.tool_button("paste", IconName::Clipboard, "Paste", Command::Paste, cx))
             .child(self.tool_button(
                 "verify",
                 IconName::CircleCheck,
@@ -905,6 +766,7 @@ impl ShellView {
             .into_any_element()
     }
 
+    /// Editor tabs with close buttons; the selected tab follows the active project.
     fn render_tabs(&self, cx: &mut App) -> impl IntoElement {
         let state = self.state.clone();
         let tab_bar_state = state.clone();
@@ -938,6 +800,7 @@ impl ShellView {
             .into_any_element()
     }
 
+    /// The active project's canvas or editor, or a placeholder while none is open.
     fn render_main_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.state.read(cx).active().and_then(|project| {
             project
@@ -963,6 +826,7 @@ impl ShellView {
         }
     }
 
+    /// The collapsible error list between the editor and the process bar.
     fn render_error_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let shell: WeakEntity<ShellView> = cx.entity().downgrade();
         let errors: Vec<ErrorInfo> = self.state.read(cx).errors.clone();
@@ -983,7 +847,7 @@ impl ShellView {
             )
             .content(
                 v_flex()
-                    .max_h(px(200.0))
+                    .max_h(ERROR_LIST_MAX_HEIGHT)
                     .overflow_y_scrollbar()
                     .px_2()
                     .pb_2()
@@ -1011,16 +875,7 @@ impl ShellView {
         let state = self.state.read(cx);
         let status_text = state.status_text.clone();
         let tasks_open = state.tasks_open;
-        let running: Vec<&Task> = state
-            .tasks
-            .iter()
-            .filter(|task| matches!(task.status, TaskStatus::InProgress))
-            .collect();
-        let failed: Vec<&Task> = state
-            .tasks
-            .iter()
-            .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
-            .collect();
+        let (running, _, failed) = tasks_by_status(&state.tasks);
         let tasks_state = self.state.clone();
         let run_shell = shell.clone();
         let popover_shell: WeakEntity<ShellView> = cx.entity().downgrade();
@@ -1070,6 +925,159 @@ impl ShellView {
     }
 }
 
+/// The background run body: compile, start the simulation, report progress,
+/// then download the cached result. Every outcome — errors included —
+/// reaches the UI as a [`RunEvent`]; this function never touches the state.
+fn run_thread(
+    facade: Arc<SimulationServerFacade>,
+    model: LismaTextModel,
+    parameters: SimulationParameters,
+    event_tx: std::sync::mpsc::Sender<RunEvent>,
+) {
+    let compiled = match facade.compile_model(&model.full_text) {
+        Ok(result) if result.errors.is_empty() => result,
+        Ok(result) => {
+            let _ = event_tx.send(RunEvent::CompileErrors(
+                result
+                    .errors
+                    .iter()
+                    .map(|error| to_error_info(error, &model))
+                    .collect(),
+            ));
+            return;
+        }
+        Err(error) => {
+            let _ = event_tx.send(RunEvent::Failed(error.to_string()));
+            return;
+        }
+    };
+    let params = run_params(&parameters, compiled.model_id);
+    let simulation_id = match facade.run_simulation(&params) {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = event_tx.send(RunEvent::Failed(error.to_string()));
+            return;
+        }
+    };
+    let _ = event_tx.send(RunEvent::Started(simulation_id));
+    let span = params.end_time - params.start_time;
+    let progress_tx = event_tx.clone();
+    facade.monitor_simulation(simulation_id, move |progress| {
+        let normalized = if span > 0.0 {
+            ((progress.current_time - params.start_time) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let _ = progress_tx.send(RunEvent::Progress(normalized as f32));
+    });
+    let started = Instant::now();
+    let details = run_details(&parameters, started);
+    let result = facade
+        .download_result_to_cache(simulation_id)
+        .map(|cached| (cached.file, cached.column_names, details))
+        .map_err(|error| error.to_string());
+    let _ = event_tx.send(RunEvent::Finished(result));
+}
+
+/// The completed task's statistics block: the integration setup that ran
+/// plus the wall time of the run.
+fn run_details(parameters: &SimulationParameters, started: Instant) -> String {
+    format!(
+        "Cauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nTime: {} ms",
+        crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
+        crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
+        crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
+        parameters.integration_method_parameters.selected_method,
+        crate::settings_panel::format_number(parameters.integration_method_parameters.accuracy),
+        parameters.integration_method_parameters.is_stable_in_use,
+        started.elapsed().as_millis(),
+    )
+}
+
+/// Applies one [`RunEvent`] to the state; returns whether the run has ended
+/// (compilation errors, failure or completion), which stops the drain loop.
+fn dispatch_run_event(state: &mut AppState, task_id: usize, event: RunEvent) -> bool {
+    match event {
+        RunEvent::CompileErrors(errors) => {
+            state.errors = errors;
+            state.is_running = false;
+            state.status_text = "Compilation failed".to_string();
+            finish_task(state, task_id, Err("Compilation failed".into()));
+            true
+        }
+        RunEvent::Failed(message) => {
+            state.is_running = false;
+            state.status_text = message.clone();
+            finish_task(state, task_id, Err(message));
+            true
+        }
+        RunEvent::Started(simulation_id) => {
+            state.tasks.push(Task {
+                id: task_id,
+                progress: 0.0,
+                simulation_id: Some(simulation_id),
+                status: TaskStatus::InProgress,
+                details_open: false,
+            });
+            state.status_text = "Running...".to_string();
+            false
+        }
+        RunEvent::Progress(progress) => {
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == task_id) {
+                task.progress = progress;
+            }
+            false
+        }
+        RunEvent::Finished(result) => {
+            let status_text = match &result {
+                Ok(_) => format!("Task #{task_id} completed"),
+                // The failure indicator in the status bar
+                // owns the message; nothing stale may remain.
+                Err(_) => String::new(),
+            };
+            finish_task(state, task_id, result);
+            state.is_running = false;
+            state.status_text = status_text;
+            true
+        }
+    }
+}
+
+/// Splits tasks into the three status groups the status bar and the tasks
+/// popover render; order within each group follows the input.
+fn tasks_by_status(tasks: &[Task]) -> (Vec<&Task>, Vec<&Task>, Vec<&Task>) {
+    let in_progress = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::InProgress))
+        .collect();
+    let completed = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Completed { .. }))
+        .collect();
+    let failed = tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
+        .collect();
+    (in_progress, completed, failed)
+}
+
+/// The runner phase a task is in: compiling until the simulation id
+/// arrives, simulating afterwards.
+fn task_phase(task: &Task) -> &'static str {
+    if task.simulation_id.is_none() {
+        "Compiling…"
+    } else {
+        "Simulating…"
+    }
+}
+
+/// The title label shared by the task row renderers.
+fn task_title(id: usize) -> Label {
+    Label::new(format!("Task #{id}"))
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+}
+
 /// Live runner state for the status bar: phase plus progress for a single
 /// run, an aggregate spinner for several, the failure count otherwise, and
 /// the last plain status message when nothing is in flight.
@@ -1085,11 +1093,7 @@ fn run_state_cluster(
     if let Some(task) = running.first() {
         let compiling = task.simulation_id.is_none();
         if running.len() == 1 {
-            let phase = if compiling {
-                "Compiling…"
-            } else {
-                "Simulating…"
-            };
+            let phase = task_phase(task);
             cluster.extend(vec![
                 Label::new(phase)
                     .text_sm()
@@ -1157,23 +1161,12 @@ fn render_tasks_popover(
     shell: WeakEntity<ShellView>,
     colors: ColorTokens,
 ) -> impl IntoElement {
-    let in_progress: Vec<&Task> = tasks
-        .iter()
-        .filter(|task| matches!(task.status, TaskStatus::InProgress))
-        .collect();
-    let completed: Vec<&Task> = tasks
-        .iter()
-        .filter(|task| matches!(task.status, TaskStatus::Completed { .. }))
-        .collect();
-    let failed: Vec<&Task> = tasks
-        .iter()
-        .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
-        .collect();
+    let (in_progress, completed, failed) = tasks_by_status(&tasks);
     v_flex()
         .w_96()
         .p_2()
         .gap_1()
-        .max_h(px(420.0))
+        .max_h(TASKS_POPOVER_MAX_HEIGHT)
         .overflow_y_scrollbar()
         .when(
             in_progress.is_empty() && completed.is_empty() && failed.is_empty(),
@@ -1209,12 +1202,14 @@ fn render_tasks_popover(
         })
 }
 
+/// A tasks-popover section title with its task count.
 fn section_header(name: &str, count: usize) -> impl IntoElement {
     Label::new(format!("{name} ({count})"))
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
 }
 
+/// One in-progress task row: title, phase, abort button and progress bar.
 fn in_progress_row(
     task: &Task,
     shell: &WeakEntity<ShellView>,
@@ -1222,22 +1217,14 @@ fn in_progress_row(
 ) -> impl IntoElement {
     let id = task.id;
     let abort_shell = shell.clone();
-    let phase = if task.simulation_id.is_none() {
-        "Compiling…"
-    } else {
-        "Simulating…"
-    };
+    let phase = task_phase(task);
     v_flex()
         .gap_1()
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    Label::new(format!("Task #{id}"))
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM),
-                )
+                .child(task_title(id))
                 .child(
                     Label::new(phase)
                         .text_sm()
@@ -1261,6 +1248,7 @@ fn in_progress_row(
         )
 }
 
+/// One completed task row: title plus details toggle, Show, Export and Remove.
 fn completed_row(
     task: &Task,
     shell: &WeakEntity<ShellView>,
@@ -1280,11 +1268,7 @@ fn completed_row(
         h_flex()
             .items_center()
             .gap_1()
-            .child(
-                Label::new(format!("Task #{id}"))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM),
-            )
+            .child(task_title(id))
             .child(div().flex_1())
             .child(
                 Button::new(("toggle-details", id))
@@ -1345,6 +1329,7 @@ fn completed_row(
     row
 }
 
+/// One failed task row: title, the failure message and Remove.
 fn failed_row(
     task: &Task,
     shell: &WeakEntity<ShellView>,
@@ -1359,11 +1344,7 @@ fn failed_row(
     h_flex()
         .items_center()
         .gap_2()
-        .child(
-            Label::new(format!("Task #{id}"))
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM),
-        )
+        .child(task_title(id))
         .child(
             Label::new(ellipsis(&message, 40))
                 .text_sm()
@@ -1394,6 +1375,7 @@ fn ellipsis(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Maps the UI parameters and the compiled model id onto the runner's launch parameters.
 fn run_params(parameters: &SimulationParameters, model_id: String) -> RunSimulationParams {
     RunSimulationParams {
         start_time: parameters.cauchy_initials.start_time,
@@ -1418,6 +1400,7 @@ fn run_params(parameters: &SimulationParameters, model_id: String) -> RunSimulat
     }
 }
 
+/// One compiler error as an error-list row, with its fragment resolved from the model.
 fn to_error_info(error: &CompilationError, model: &LismaTextModel) -> ErrorInfo {
     ErrorInfo {
         row: error.row,
@@ -1427,6 +1410,8 @@ fn to_error_info(error: &CompilationError, model: &LismaTextModel) -> ErrorInfo 
     }
 }
 
+/// Applies a run outcome to its task: completed with file, columns and
+/// details, or failed with the message.
 fn finish_task(
     state: &mut AppState,
     task_id: usize,
@@ -1447,6 +1432,8 @@ fn finish_task(
     }
 }
 
+/// Writes the project's saved body to `path`. Write errors are swallowed on
+/// purpose: the save status comes from the caller.
 fn write_project(project: &Project, path: &std::path::Path) {
     match &project.body {
         crate::state::ProjectBody::Text(text) => {
@@ -1531,6 +1518,26 @@ fn watch_prompt_stall(
     .detach();
 }
 
+/// Drives one file prompt on the shell's behalf: owns the receiver, the
+/// stall watch and the outcome collapse, so a portal failure becomes status
+/// text here. Returns the selected paths; `None` covers cancelling and
+/// failure alike, leaving each caller only its post-selection work.
+async fn prompt_paths(
+    shell: &WeakEntity<ShellView>,
+    options: gpui_kit::PathPromptOptions,
+    cx: &mut AsyncApp,
+) -> Option<Vec<PathBuf>> {
+    let receiver = cx.update(|app| app.prompt_for_paths(options));
+    let resolved = Arc::new(AtomicBool::new(false));
+    watch_prompt_stall(shell, &resolved, cx);
+    let (paths, failure) = prompt_paths_result(receiver.await);
+    resolved.store(true, Ordering::Release);
+    if let Some(message) = failure {
+        let _ = shell.update(cx, |shell, cx| shell.set_status(message, cx));
+    }
+    paths
+}
+
 /// Routes dispatched actions (menu, key bindings) into the shell. The global
 /// App listener outlives frames, unlike the per-frame window dispatch tree.
 fn bind_action<A: gpui_kit::Action>(
@@ -1558,7 +1565,12 @@ impl Render for ShellView {
         }
         v_flex()
             .size_full()
-            .child(div().w_full().h(px(30.0)).child(self.menu_bar.clone()))
+            .child(
+                div()
+                    .w_full()
+                    .h(MENU_BAR_HEIGHT)
+                    .child(self.menu_bar.clone()),
+            )
             .child(self.render_tool_bar(cx))
             .child(
                 h_flex()
@@ -1574,7 +1586,7 @@ impl Render for ShellView {
                     )
                     .child(
                         div()
-                            .w(px(260.0))
+                            .w(SETTINGS_PANEL_WIDTH)
                             .border_l_1()
                             .border_color(cx.theme().border)
                             .child(self.settings.clone()),
@@ -1618,7 +1630,6 @@ mod tests {
                 state.tasks = vec![
                     Task {
                         id: 1,
-                        name: "Task #1".into(),
                         progress: 0.5,
                         simulation_id: Some(7),
                         status: TaskStatus::InProgress,
@@ -1626,7 +1637,6 @@ mod tests {
                     },
                     Task {
                         id: 2,
-                        name: "Task #2".into(),
                         progress: 1.0,
                         simulation_id: Some(8),
                         status: TaskStatus::Completed {
@@ -1638,7 +1648,6 @@ mod tests {
                     },
                     Task {
                         id: 3,
-                        name: "Task #3".into(),
                         progress: 0.0,
                         simulation_id: None,
                         status: TaskStatus::Failed("runner exited".into()),

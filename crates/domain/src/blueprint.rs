@@ -1,6 +1,8 @@
 //! The blueprint (statechart) model: states, transactions and loop
 //! transactions; the `*.iscm2` JSON format (Kotlin `BlueprintModelSerializer`)
-//! and the LISMA codegen (Kotlin `LismaCodegen`).
+//! and the LISMA codegen (Kotlin `LismaCodegen`). The Kotlin reference calls
+//! these transitions `transactions`; the app's UI copy and code say
+//! "transition" for the same concept.
 
 use std::collections::HashMap;
 

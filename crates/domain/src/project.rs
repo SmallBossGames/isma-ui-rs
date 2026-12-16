@@ -6,13 +6,6 @@ use std::path::Path;
 pub const LEGACY_EXTENSION: &str = "im";
 pub const TEXT_EXTENSION: &str = "im2";
 pub const BLUEPRINT_EXTENSION: &str = "iscm2";
-pub const SIMULATION_PARAMETERS_FILE: &str = "*.params.json";
-pub const SIMULATION_RESULTS_FILE: &str = "*.csv";
-pub const APPLICATION_PREFERENCES_FILE: &str = "preferences.json";
-
-/// The reference's rejection message for legacy `*.im` projects.
-pub const LEGACY_PROJECT_MESSAGE: &str =
-    "Legacy .im files are no longer supported. Please convert to .isma format first.";
 
 /// The project file kind by extension.
 ///
@@ -22,7 +15,7 @@ pub const LEGACY_PROJECT_MESSAGE: &str =
 /// three known kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectKind {
-    /// Legacy `*.im` — rejected with [`LEGACY_PROJECT_MESSAGE`].
+    /// Legacy `*.im` — rejected; the app carries the user-facing wording.
     Legacy,
     /// Plain LISMA text `*.im2`.
     Text,

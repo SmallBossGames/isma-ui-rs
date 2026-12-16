@@ -8,13 +8,12 @@ use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Mutex,
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 
 use crate::external::dtos::CachedSimulationResult;
@@ -25,7 +24,6 @@ use crate::external::{CliToolError, ToolError};
 /// keep the pipe drained at full speed.
 const SOURCE_BUFFER_SIZE: usize = 32 * 1024;
 const SINK_BUFFER_SIZE: usize = 8 * 1024;
-const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum StreamEvent {
     Time(f64),
@@ -66,7 +64,6 @@ impl ActiveSimulation {
         let pid = child.id();
 
         let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
         // Lossy, as the reference's `decodeToString()`.
         let stderr_handle = thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -163,33 +160,9 @@ impl ActiveSimulation {
                 return;
             }
         }
-        send_signal(self.pid, "TERM");
-        let deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
-        while Instant::now() < deadline {
-            if matches!(
-                self.child.lock().expect("child lock").try_wait(),
-                Ok(Some(_))
-            ) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        // The reference's hard kill is native (`destroyForcibly`); the
-        // `kill` utility is best-effort only, so fall back to the native
-        // kill — a failed signal must never strand the child.
-        let _ = self.child.lock().expect("child lock").kill();
-        let _ = self.child.lock().expect("child lock").wait();
+        let mut child = self.child.lock().expect("child lock");
+        terminate_child(&mut child, self.pid);
     }
-}
-
-/// Best-effort signal delivery via the `kill` utility, as the reference does.
-pub(crate) fn send_signal(pid: u32, signal: &str) {
-    let _ = Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Tees the runner's stdout into the result file while parsing rows; sends
@@ -286,7 +259,7 @@ fn read_u16_tee(input: &mut impl Read, sink: &mut impl Write) -> io::Result<u16>
 mod tests {
     use super::*;
     use crate::external::launcher::CliLauncher;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// One column (TIME), one row at time 0.5, clean exit.
     fn one_row_payload() -> Vec<u8> {
@@ -306,7 +279,7 @@ mod tests {
             "runner.sh",
             &format!("cat '{}'", payload.display()),
         );
-        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let launcher = CliLauncher::with_path(script);
         let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
 
         assert_eq!(simulation.take_time(), Some(0.5));
@@ -385,7 +358,7 @@ mod tests {
             "runner.sh",
             &format!("cat '{}'", payload.display()),
         );
-        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let launcher = CliLauncher::with_path(script);
         let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
 
         assert_eq!(simulation.take_time(), Some(1.25));
@@ -402,7 +375,7 @@ mod tests {
             "runner.sh",
             &format!("cat '{}'", payload.display()),
         );
-        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let launcher = CliLauncher::with_path(script);
         let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
         simulation.get_result().unwrap(); // the process exited and was reaped
 
@@ -424,7 +397,7 @@ mod tests {
             "runner.sh",
             "exec sleep 30\n",
         );
-        let launcher = CliLauncher::with_path("simulation-runner-cli", script);
+        let launcher = CliLauncher::with_path(script);
         let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
 
         let started = Instant::now();

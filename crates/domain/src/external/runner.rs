@@ -8,7 +8,7 @@
 //! stderr). `--list-methods` prints the bundled integration method names,
 //! one per line.
 
-use std::{io::Read, process::Stdio, thread};
+use std::process::Stdio;
 
 use crate::external::active::ActiveSimulation;
 use crate::external::dtos::RunSimulationParams;
@@ -17,7 +17,7 @@ use crate::external::{CliToolError, ToolError};
 
 const TOOL_NAME: &str = "simulation-runner-cli";
 
-pub struct SimulationRunnerCli {
+pub(crate) struct SimulationRunnerCli {
     launcher: CliLauncher,
 }
 
@@ -40,8 +40,6 @@ impl SimulationRunnerCli {
             .stderr(Stdio::piped());
         let mut child = crate::external::launcher::spawn_with_retry(&mut command)?;
 
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
         // Lossy, as the reference's `decodeToString()`.
         let stdout_handle = thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -73,7 +71,7 @@ impl SimulationRunnerCli {
 
 /// Builds the runner command-line arguments for a simulation run (Kotlin
 /// `buildArguments`).
-pub fn build_arguments(params: &RunSimulationParams) -> Vec<String> {
+fn build_arguments(params: &RunSimulationParams) -> Vec<String> {
     let mut args = vec![
         "--model".to_string(),
         params.compiled_model_id.clone(),
