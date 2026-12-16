@@ -8,7 +8,7 @@
 
 use gpui_kit::component::{
     ActiveTheme, Theme,
-    button::Button,
+    button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
     label::Label,
@@ -16,9 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, Size, Subscription, TestSupportExt, WeakEntity, base::ElementExt, div,
-    prelude::*, px, size,
+    Context, Entity, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, Size, Subscription, TestSupportExt, WeakEntity,
+    assets::IconName, base::ElementExt, div, prelude::*, px, size,
 };
 use isma_domain::blueprint::{
     BlueprintLoopTransaction, BlueprintModel, BlueprintState, BlueprintTransaction,
@@ -525,6 +525,9 @@ impl BlueprintCanvasView {
             (transaction.alias.clone(), transaction.predicate.clone());
         alias.update(cx, |input, cx| input.set_value(alias_value, window, cx));
         predicate.update(cx, |input, cx| input.set_value(predicate_value, window, cx));
+        // The popover is an editor, so opening it parks the caret in the
+        // first field; Escape then dismisses it while typing.
+        alias.update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
         let target_index = index;
         let alias_for_obs = alias.clone();
         let predicate_for_obs = predicate.clone();
@@ -1037,6 +1040,7 @@ impl BlueprintCanvasView {
             return div().into_any_element();
         };
         let weak = self.weak.clone();
+        let weak_close = weak.clone();
         div()
             .absolute()
             .left(px(
@@ -1066,12 +1070,28 @@ impl BlueprintCanvasView {
                 v_flex()
                     .gap_2()
                     .child(
-                        Label::new(format!(
-                            "{} → {}",
-                            transaction.start_state_name, transaction.end_state_name
-                        ))
-                        .text_sm()
-                        .text_color(theme.colors.muted_foreground),
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(format!(
+                                    "{} → {}",
+                                    transaction.start_state_name, transaction.end_state_name
+                                ))
+                                .text_sm()
+                                .text_color(theme.colors.muted_foreground),
+                            )
+                            .child(
+                                Button::new("transition-editor-close")
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .tooltip("Close (Esc)")
+                                    .on_click(move |_event, _window, cx| {
+                                        let _ = weak_close.update(cx, |view, cx| {
+                                            view.close_transition_editor(cx)
+                                        });
+                                    }),
+                            ),
                     )
                     .child(Label::new("Alias (optional)").text_sm())
                     .child(Input::new(&alias))
@@ -1774,6 +1794,22 @@ mod tests {
             view.transition_editor.as_ref().map(|(i, _, _)| *i)
         });
         assert_eq!(editor, Some(0));
+        // The popover carries a visible close button; clicking it dismisses
+        // the editor without touching the model.
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = window.find("transition-editor-close").bounds();
+            let center = point(
+                px(f32::from(bounds.origin.x) + bounds.size.width.as_f32() / 2.0),
+                px(f32::from(bounds.origin.y) + bounds.size.height.as_f32() / 2.0),
+            );
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+        });
+        let editor = view.read_with(cx, |view, _| {
+            view.transition_editor.as_ref().map(|(i, _, _)| *i)
+        });
+        assert_eq!(editor, None);
     }
 
     /// In removal mode a click on the drawn arrow removes the transaction.

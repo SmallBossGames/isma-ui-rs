@@ -1,13 +1,14 @@
 //! Chart variable selection dialog, mirroring the reference
 //! `SelectVariablesDialogWindow`: an X-axis picker over the result columns,
-//! a multi-select list of Y axes with select-all / unselect-all, and
-//! OK / Cancel. On OK the shell hands the result file, the chosen X axis and
-//! the chosen Y columns to GrIn; Cancel just closes the dialog.
+//! a multi-select list of Y axes with bulk select / deselect, and
+//! Cancel / Plot. Plot stays disabled until at least one Y axis is picked;
+//! on confirm the shell hands the result file, the chosen X axis and the
+//! chosen Y columns to GrIn; Cancel just closes the dialog.
 
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::component::{
-    IndexPath, WindowExt,
+    ActiveTheme, Disableable, IndexPath, WindowExt,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     dialog::DialogFooter,
@@ -104,10 +105,9 @@ pub fn open(
         shell: shell.clone(),
         file: file.clone(),
     };
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        alert
-            .confirm()
-            .title("Select Variables for Chart")
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        dialog
+            .title("Select chart variables")
             .width(DIALOG_WIDTH)
             .content({
                 let DialogHandles {
@@ -135,38 +135,50 @@ pub fn open(
                         .collect();
                     let select_all = selection.clone();
                     let unselect_all = selection.clone();
+                    let has_y_axis = !selection.read(cx).y_axes().is_empty();
                     content
-                        .child(Label::new("X-Axis:").font_weight(FontWeight::SEMIBOLD))
+                        .child(Label::new("X axis").font_weight(FontWeight::SEMIBOLD))
                         .child(Select::new(&x_state))
                         .child(
-                            Label::new("Y-Axis (multi-select):").font_weight(FontWeight::SEMIBOLD),
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new("Y axes").font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    h_flex().gap_1().children([
+                                        Button::new("select-all-variables")
+                                            .label("Select all")
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                select_all
+                                                    .update(cx, |state, _| state.select_all());
+                                                window.refresh();
+                                            }),
+                                        Button::new("unselect-all-variables")
+                                            .label("Deselect all")
+                                            .ghost()
+                                            .on_click(move |_, window, cx| {
+                                                unselect_all
+                                                    .update(cx, |state, _| state.clear_all());
+                                                window.refresh();
+                                            }),
+                                    ]),
+                                ),
                         )
                         .child(
                             v_flex()
+                                .gap_1()
                                 .max_h(Y_LIST_MAX_HEIGHT)
                                 .overflow_y_scrollbar()
                                 .children(rows),
                         )
-                        .child(
-                            v_flex().gap_2().child(
-                                h_flex().justify_end().gap_2().children([
-                                    Button::new("select-all-variables")
-                                        .label("Select All")
-                                        .outline()
-                                        .on_click(move |_, window, cx| {
-                                            select_all.update(cx, |state, _| state.select_all());
-                                            window.refresh();
-                                        }),
-                                    Button::new("unselect-all-variables")
-                                        .label("Unselect All")
-                                        .outline()
-                                        .on_click(move |_, window, cx| {
-                                            unselect_all.update(cx, |state, _| state.clear_all());
-                                            window.refresh();
-                                        }),
-                                ]),
-                            ),
-                        )
+                        .when(!has_y_axis, |content| {
+                            content.child(
+                                Label::new("Pick at least one Y axis to plot.")
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        })
                 }
             })
             .footer({
@@ -176,13 +188,24 @@ pub fn open(
                     shell,
                     file,
                 } = handles.clone();
+                let has_y_axis = !selection.read(cx).y_axes().is_empty();
                 DialogFooter::new()
+                    .child(Button::new("variables-cancel").label("Cancel").on_click(
+                        move |_event, window, cx| {
+                            window.close_dialog(cx);
+                        },
+                    ))
                     .child({
-                        Button::new("variables-ok").label("OK").primary().on_click(
-                            move |_event, window, cx| {
+                        Button::new("variables-plot")
+                            .label("Plot")
+                            .primary()
+                            .disabled(!has_y_axis)
+                            .on_click(move |_event, window, cx| {
+                                // Plot is disabled without a Y axis and the
+                                // select always holds an X axis, so the
+                                // selection below is present here.
                                 let Some(x_axis) = x_state.read(cx).selected_value().cloned()
                                 else {
-                                    window.close_dialog(cx);
                                     return;
                                 };
                                 let y_axes = selection.read(cx).y_axes().iter().cloned().collect();
@@ -192,15 +215,7 @@ pub fn open(
                                     shell.launch_grin(file, x_axis, y_axes, cx);
                                 });
                                 window.close_dialog(cx);
-                            },
-                        )
-                    })
-                    .child({
-                        Button::new("variables-cancel").label("Cancel").on_click(
-                            move |_event, window, cx| {
-                                window.close_dialog(cx);
-                            },
-                        )
+                            })
                     })
             })
     });

@@ -190,7 +190,7 @@ impl ShellView {
                 multiple: true,
                 directories: false,
                 files: true,
-                prompt: None,
+                prompt: Some("Open statechart or text file".into()),
             };
             let Some(paths) = prompt_paths(&shell, options, cx).await else {
                 return;
@@ -268,7 +268,7 @@ impl ShellView {
                 multiple: false,
                 directories: false,
                 files: true,
-                prompt: None,
+                prompt: Some("Save statechart as".into()),
             };
             let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
                 return;
@@ -511,7 +511,7 @@ impl ShellView {
                 multiple: false,
                 directories: false,
                 files: true,
-                prompt: None,
+                prompt: Some("Export task results".into()),
             };
             let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
                 return;
@@ -600,7 +600,7 @@ impl ShellView {
                 multiple: false,
                 directories: false,
                 files: true,
-                prompt: None,
+                prompt: Some("Save settings file".into()),
             };
             let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
                 return;
@@ -630,7 +630,7 @@ impl ShellView {
                 multiple: false,
                 directories: false,
                 files: true,
-                prompt: None,
+                prompt: Some("Open settings file".into()),
             };
             let Some(mut paths) = prompt_paths(&shell, options, cx).await else {
                 return;
@@ -722,23 +722,23 @@ impl ShellView {
             .child(self.tool_button(
                 "new-text",
                 IconName::CirclePlus,
-                "New Text",
+                "New text",
                 Command::NewText,
                 cx,
             ))
             .child(self.tool_button(
                 "new-blueprint",
                 IconName::SquarePlus,
-                "New Statechart",
+                "New statechart",
                 Command::NewBlueprint,
                 cx,
             ))
-            .child(self.tool_button("open", IconName::FolderOpen, "Open", Command::Open, cx))
+            .child(self.tool_button("open", IconName::FolderOpen, "Open…", Command::Open, cx))
             .child(self.tool_button("save", IconName::Save, "Save", Command::Save, cx))
             .child(self.tool_button(
                 "save-all",
                 IconName::Files,
-                "Save All",
+                "Save all",
                 Command::SaveAll,
                 cx,
             ))
@@ -752,14 +752,14 @@ impl ShellView {
             .child(self.tool_button(
                 "store-settings",
                 IconName::Bookmark,
-                "Store Settings",
+                "Store settings…",
                 Command::StoreSettings,
                 cx,
             ))
             .child(self.tool_button(
                 "load-settings",
                 IconName::FolderOpen,
-                "Load Settings",
+                "Load settings…",
                 Command::LoadSettings,
                 cx,
             ))
@@ -1291,7 +1291,7 @@ fn completed_row(
             )
             .child(
                 Button::new(("show-task", id))
-                    .label("Show")
+                    .label("Show…")
                     .ghost()
                     .compact()
                     .on_click(move |_: &ClickEvent, window, cx| {
@@ -1300,7 +1300,7 @@ fn completed_row(
             )
             .child(
                 Button::new(("export-task", id))
-                    .label("Export")
+                    .label("Export…")
                     .ghost()
                     .compact()
                     .on_click(move |_: &ClickEvent, _, cx| {
