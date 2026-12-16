@@ -175,7 +175,7 @@ impl TextView {
         self.latest_version = self.next_version;
         let version = self.next_version;
         let text = self.text();
-        // gpui-pre cancels a Task the moment it is dropped, so the future
+        // gpui cancels a Task the moment it is dropped, so the future
         // must be detached to actually run (a bare `let _task =` would be
         // dropped when this method returns and never poll).
         cx.spawn(async move |view, cx| {

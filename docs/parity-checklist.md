@@ -21,7 +21,8 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   development machine the portal receiver stalls before the `OpenFile` call
   reaches the bus (evidenced by dbus-monitor), so a 12 s watchdog surfaces a
   status message instead of silence; the dialog itself is blocked upstream
-  (gpui-pre 0.3.16 / ashpd 0.13.13). Deviation, recorded.
+  (diagnosed on gpui-pre 0.3.16 / ashpd 0.13.13; the portal path moved to
+  gpui 0.3.0 with the gpui-kit 1.0 bump). Deviation, recorded.
 - **Antiparallel transitions** (JavaFX `ARROW_LINE_OFFSET`): every line is
   shifted perpendicular to its direction, so a pair like `Up <-> Down`
   draws as two parallel arrows on opposite sides, each separately
