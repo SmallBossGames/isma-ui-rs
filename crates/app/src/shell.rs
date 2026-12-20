@@ -37,7 +37,7 @@ use gpui_kit::{
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
     external::{
-        dtos::{CompilationError, RunSimulationParams},
+        dtos::{CompilationError, RunSimulationParams, SimulationBackend},
         facade::SimulationServerFacade,
     },
     lisma_text::LismaTextModel,
@@ -109,19 +109,26 @@ impl ShellView {
     pub fn new(
         methods: Vec<String>,
         local_config: crate::config::LocalConfig,
+        backend: SimulationBackend,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = cx.new(|_| AppState::new(methods, local_config.clone()));
+        // The native runner is optional: the facade exists with the JVM
+        // tools alone, and a native run then fails with a config error.
         let facade = local_config
             .compiler()
             .and_then(|compiler| {
-                local_config
-                    .runner()
-                    .map(|runner| Arc::new(SimulationServerFacade::new(compiler, runner)))
+                local_config.runner().map(|runner| {
+                    Arc::new(SimulationServerFacade::new(
+                        compiler,
+                        runner,
+                        local_config.runner_native().ok(),
+                    ))
+                })
             })
             .ok();
-        let settings = cx.new(|cx| SettingsPanel::new(state.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsPanel::new(state.clone(), backend, window, cx));
         // The reference's shutdown hook stops GrIn when the JVM exits
         // (`GrinProcessLauncher.kt` registers a hook calling `stop()`); the
         // subscription is retained so dropping it cannot cancel the hook.
@@ -327,8 +334,9 @@ impl ShellView {
         cx.quit();
     }
 
-    /// Writes session state (open paths, window geometry) to preferences.
-    /// Runs on exit and on window close so the next launch can restore it.
+    /// Writes session state (open paths, window geometry, the simulation
+    /// backend) to preferences. Runs on exit and on window close so the next
+    /// launch can restore it.
     fn persist_session(&self, cx: &App) {
         let paths: Vec<String> = self
             .state
@@ -343,6 +351,7 @@ impl ShellView {
         preferences
             .default_files_preferences_model
             .last_opened_project_path = paths;
+        preferences.simulation_backend = Some(self.settings.read(cx).selected_backend(cx));
         if let Some(bounds) = self.last_bounds {
             preferences.window_preferences = isma_domain::preferences::WindowPreferences {
                 height: f64::from(bounds.size.height),
@@ -419,6 +428,9 @@ impl ShellView {
             }
             parameters
         };
+        // The backend is a property of this run: the panel's select decides
+        // the compile target and the runner tool (switching recompiles).
+        let backend = self.settings.read(cx).selected_backend(cx);
         let state = self.state.clone();
         let task_id = self.state.update(cx, |state, _| {
             state.is_running = true;
@@ -427,7 +439,7 @@ impl ShellView {
         });
         let (event_tx, event_rx) = std::sync::mpsc::channel::<RunEvent>();
         std::thread::spawn(move || {
-            run_thread(facade, model, parameters, event_tx);
+            run_thread(facade, model, parameters, backend, event_tx);
         });
         cx.spawn(async move |shell, cx| {
             loop {
@@ -932,9 +944,10 @@ fn run_thread(
     facade: Arc<SimulationServerFacade>,
     model: LismaTextModel,
     parameters: SimulationParameters,
+    backend: SimulationBackend,
     event_tx: std::sync::mpsc::Sender<RunEvent>,
 ) {
-    let compiled = match facade.compile_model(&model.full_text) {
+    let compiled = match facade.compile_model(&model.full_text, backend) {
         Ok(result) if result.errors.is_empty() => result,
         Ok(result) => {
             let _ = event_tx.send(RunEvent::CompileErrors(
@@ -951,7 +964,7 @@ fn run_thread(
             return;
         }
     };
-    let params = run_params(&parameters, compiled.model_id);
+    let params = run_params(&parameters, backend, compiled.model_id);
     let simulation_id = match facade.run_simulation(&params) {
         Ok(id) => id,
         Err(error) => {
@@ -971,7 +984,7 @@ fn run_thread(
         let _ = progress_tx.send(RunEvent::Progress(normalized as f32));
     });
     let started = Instant::now();
-    let details = run_details(&parameters, started);
+    let details = run_details(&parameters, backend, started);
     let result = facade
         .download_result_to_cache(simulation_id)
         .map(|cached| (cached.file, cached.column_names, details))
@@ -981,9 +994,13 @@ fn run_thread(
 
 /// The completed task's statistics block: the integration setup that ran
 /// plus the wall time of the run.
-fn run_details(parameters: &SimulationParameters, started: Instant) -> String {
+fn run_details(
+    parameters: &SimulationParameters,
+    backend: SimulationBackend,
+    started: Instant,
+) -> String {
     format!(
-        "Cauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nTime: {} ms",
+        "Backend: {backend}\nCauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nTime: {} ms",
         crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
@@ -1376,7 +1393,11 @@ fn ellipsis(text: &str, max_chars: usize) -> String {
 }
 
 /// Maps the UI parameters and the compiled model id onto the runner's launch parameters.
-fn run_params(parameters: &SimulationParameters, model_id: String) -> RunSimulationParams {
+fn run_params(
+    parameters: &SimulationParameters,
+    backend: SimulationBackend,
+    model_id: String,
+) -> RunSimulationParams {
     RunSimulationParams {
         start_time: parameters.cauchy_initials.start_time,
         end_time: parameters.cauchy_initials.end_time,
@@ -1388,6 +1409,7 @@ fn run_params(parameters: &SimulationParameters, model_id: String) -> RunSimulat
         accuracy: parameters.integration_method_parameters.accuracy,
         is_accuracy_in_use: parameters.integration_method_parameters.is_accuracy_in_use,
         is_stability_control_in_use: parameters.integration_method_parameters.is_stable_in_use,
+        backend,
         compiled_model_id: model_id,
         event_detection_gamma: parameters
             .event_detection_parameters
@@ -1560,8 +1582,11 @@ impl Render for ShellView {
         if self.state.read(cx).settings_dirty {
             self.state
                 .update(cx, |state, _| state.settings_dirty = false);
+            // The backend choice lives in the panel: carry it over so a
+            // rebuild does not reset it.
+            let backend = self.settings.read(cx).selected_backend(cx);
             let state = self.state.clone();
-            self.settings = cx.new(|cx| SettingsPanel::new(state, window, cx));
+            self.settings = cx.new(|cx| SettingsPanel::new(state, backend, window, cx));
         }
         v_flex()
             .size_full()
@@ -1607,6 +1632,7 @@ mod tests {
         PROMPT_STALL_TIMEOUT, ShellView, ellipsis, prompt_paths_result, prompt_stalled_message,
     };
     use crate::state::{Task, TaskStatus};
+    use isma_domain::external::dtos::SimulationBackend;
 
     #[test]
     fn ellipsis_truncates_with_a_character() {
@@ -1623,7 +1649,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         shell.update(cx, |shell, cx| {
             shell.state.update(cx, |state, _| {
@@ -1674,7 +1706,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, context) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         let _ = context.draw(
             point(px(0.0), px(0.0)),
@@ -1691,7 +1729,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -1752,7 +1796,13 @@ mod tests {
         let path = dir.join("open-dialog.im2");
         std::fs::write(&path, "d0 x' = 1\n").unwrap();
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         shell.update(cx, |shell, cx| shell.open(cx));
         cx.run_until_parked();
@@ -1775,7 +1825,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         shell.update(cx, |shell, cx| shell.open(cx));
         cx.run_until_parked();
@@ -1799,7 +1855,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, cx) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         shell.update(cx, |shell, cx| {
             shell.restore_session(std::slice::from_ref(&path), cx)

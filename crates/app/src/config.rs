@@ -11,37 +11,55 @@
 use std::path::{Path, PathBuf};
 
 use config::{Config, Environment, File};
-use isma_domain::external::launcher::{
-    COMPILER_ENV, CliLauncher, GRIN_ENV, LSP_ENV, RUNNER_ENV, ToolConfigError,
+use isma_domain::external::{
+    dtos::SimulationBackend,
+    launcher::{
+        COMPILER_ENV, CliLauncher, GRIN_ENV, LSP_ENV, RUNNER_ENV, RUNNER_NATIVE_ENV,
+        ToolConfigError,
+    },
+    native_probe,
 };
 use serde::Deserialize;
 
-/// The four tool paths. Blank values count as unset.
+/// The tool paths plus the backend selection. Blank values count as unset.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Settings {
     pub compiler: Option<String>,
     pub runner: Option<String>,
+    /// The native simulation runner (the `native` backend's twin of
+    /// `runner`); optional — only the native backend needs it.
+    pub runner_native: Option<String>,
     pub grin: Option<String>,
     pub lsp: Option<String>,
+    /// `jvm` (default) or `native`; parsed leniently in `simulation_backend`.
+    pub simulation_backend: Option<String>,
 }
 
-/// The four external tools the configuration resolves.
-#[derive(Debug, Clone, Copy)]
+/// The external tools the configuration resolves.
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Tool {
     Compiler,
     Runner,
+    RunnerNative,
     Grin,
     Lsp,
 }
 
 impl Tool {
-    const ALL: [Self; 4] = [Self::Compiler, Self::Runner, Self::Grin, Self::Lsp];
+    const ALL: [Self; 5] = [
+        Self::Compiler,
+        Self::Runner,
+        Self::RunnerNative,
+        Self::Grin,
+        Self::Lsp,
+    ];
 
     /// The config key and report name of the tool.
     fn name(self) -> &'static str {
         match self {
             Self::Compiler => "compiler",
             Self::Runner => "runner",
+            Self::RunnerNative => "runner_native",
             Self::Grin => "grin",
             Self::Lsp => "lsp",
         }
@@ -53,6 +71,7 @@ impl Tool {
         match self {
             Self::Compiler => COMPILER_ENV,
             Self::Runner => RUNNER_ENV,
+            Self::RunnerNative => RUNNER_NATIVE_ENV,
             Self::Grin => GRIN_ENV,
             Self::Lsp => LSP_ENV,
         }
@@ -63,9 +82,18 @@ impl Tool {
         match self {
             Self::Compiler => settings.compiler.as_deref(),
             Self::Runner => settings.runner.as_deref(),
+            Self::RunnerNative => settings.runner_native.as_deref(),
             Self::Grin => settings.grin.as_deref(),
             Self::Lsp => settings.lsp.as_deref(),
         }
+    }
+
+    /// Whether a missing value only disables an optional feature: the
+    /// native runner backs the `native` simulation backend (off by
+    /// default, so an unset value is informational); every other tool is
+    /// required. A configured-but-missing path always fails the report.
+    fn optional(self) -> bool {
+        matches!(self, Self::RunnerNative)
     }
 }
 
@@ -141,6 +169,12 @@ impl LocalConfig {
         resolve(Tool::Runner, self.settings.runner.as_deref())
     }
 
+    /// The native simulation runner; optional — the caller degrades the
+    /// `native` backend when it does not resolve.
+    pub fn runner_native(&self) -> Result<CliLauncher, ToolConfigError> {
+        resolve(Tool::RunnerNative, self.settings.runner_native.as_deref())
+    }
+
     pub fn grin(&self) -> Result<CliLauncher, ToolConfigError> {
         resolve(Tool::Grin, self.settings.grin.as_deref())
     }
@@ -149,8 +183,31 @@ impl LocalConfig {
         resolve(Tool::Lsp, self.settings.lsp.as_deref())
     }
 
+    /// The configured simulation backend. Unset (or blank) yields `None` so
+    /// the caller can fall through to the stored preference and the `jvm`
+    /// default; an explicit invalid value warns and degrades to `jvm` —
+    /// config problems never panic.
+    pub fn simulation_backend(&self) -> Option<SimulationBackend> {
+        let value = self
+            .settings
+            .simulation_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        match value.to_ascii_lowercase().as_str() {
+            "jvm" => Some(SimulationBackend::Jvm),
+            "native" => Some(SimulationBackend::Native),
+            other => {
+                eprintln!(
+                    "ignoring invalid simulation_backend value '{other}' (expected: jvm, native); using jvm"
+                );
+                Some(SimulationBackend::Jvm)
+            }
+        }
+    }
+
     /// `(tool, path, exists)` rows for `--check-config`.
-    fn report(&self) -> [(Tool, PathBuf, bool); 4] {
+    fn report(&self) -> [(Tool, PathBuf, bool); 5] {
         Tool::ALL.map(|tool| {
             let value = tool.value(&self.settings).unwrap_or_default();
             let path = PathBuf::from(value);
@@ -203,24 +260,81 @@ fn resolve(tool: Tool, value: Option<&str>) -> Result<CliLauncher, ToolConfigErr
 }
 
 /// Prints the resolution report; returns the process exit code: 0 when
-/// every tool resolves to an existing path, 1 otherwise.
+/// every required tool resolves to an existing path, 1 otherwise. The
+/// native runner is optional (only the `native` backend needs it) but fails
+/// the report when configured and missing; rustc and the ABI probe validate
+/// the native compilation path whenever they can run.
 pub fn print_report(config: &LocalConfig) -> i32 {
+    let report = config.report();
     let mut missing = false;
-    for (tool, path, exists) in config.report() {
+    for (tool, path, exists) in &report {
         let name = tool.name();
         if path.to_string_lossy().is_empty() {
-            println!(
-                "{name}: MISSING (set the {name} key or {ENV});",
-                ENV = tool.env_var()
-            );
-            missing = true;
-        } else if exists {
+            if tool.optional() {
+                println!(
+                    "{name}: not set (optional — only the native backend needs it; set the {name} key or {ENV})",
+                    ENV = tool.env_var()
+                );
+            } else {
+                println!(
+                    "{name}: MISSING (set the {name} key or {ENV});",
+                    ENV = tool.env_var()
+                );
+                missing = true;
+            }
+        } else if *exists {
             println!("{name}: {}", path.display());
         } else {
             println!("{name}: {} NOT FOUND", path.display());
             missing = true;
         }
     }
+
+    // rustc: `ISMA_RUSTC` wins, else `rustc` on PATH — the compiler's own
+    // resolution. A configured rustc must exist; an absent one only
+    // disables the native backend (the default backend needs no toolchain).
+    let rustc = native_probe::resolve_rustc();
+    let rustc_ok = match &rustc {
+        Some(path) if path.exists() => {
+            println!("rustc: {}", path.display());
+            true
+        }
+        Some(path) => {
+            println!("rustc: {} NOT FOUND", path.display());
+            missing = true;
+            false
+        }
+        None => {
+            println!(
+                "rustc: not found (needed only by the native backend; set {ENV} or install the Rust toolchain)",
+                ENV = native_probe::RUSTC_ENV
+            );
+            false
+        }
+    };
+
+    // The ABI probe catches a compiler predating `--target` (it silently
+    // emits `.class`); it needs a resolvable compiler and rustc — either
+    // gap is already explained by the lines above.
+    let compiler_resolved = report
+        .iter()
+        .find(|(tool, _, _)| *tool == Tool::Compiler)
+        .is_some_and(|(_, path, exists)| *exists && !path.to_string_lossy().is_empty());
+    if compiler_resolved && rustc_ok {
+        let compiler_path = report
+            .iter()
+            .find(|(tool, _, _)| *tool == Tool::Compiler)
+            .map(|(_, path, _)| path.clone())
+            .expect("compiler row present");
+        match native_probe::probe_native_path(&CliLauncher::with_path(compiler_path)) {
+            Ok(()) => println!("native ABI probe: OK (artifact exports isma_abi_version = 1)"),
+            Err(reason) => {
+                println!("native ABI probe: FAILED ({reason})");
+                missing = true;
+            }
+        }
+    }
+
     i32::from(missing)
 }
 
@@ -235,7 +349,7 @@ mod tests {
         let path = dir.join("isma.toml");
         std::fs::write(
             &path,
-            "compiler = \"/opt/bin/lisma-compiler-cli\"\ngrin = \"\"\n",
+            "compiler = \"/opt/bin/lisma-compiler-cli\"\ngrin = \"\"\nrunner_native = \"/opt/bin/simulation-runner-native\"\n",
         )
         .unwrap();
         let config = LocalConfig::load(Some(&path));
@@ -244,6 +358,45 @@ mod tests {
             Some("/opt/bin/lisma-compiler-cli")
         );
         assert!(config.grin().is_err(), "blank counts as unset");
+        assert!(config.runner_native().is_ok_and(
+            |launcher| launcher.path() == Path::new("/opt/bin/simulation-runner-native")
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The backend key parses `jvm`/`native` (case-insensitive); unset and
+    /// blank fall through to `None`; an invalid value warns and degrades to
+    /// the `jvm` default.
+    #[test]
+    fn simulation_backend_parses_leniently() {
+        let dir = std::env::temp_dir().join(format!("isma-config-backend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let parse = |value: &str| {
+            let path = dir.join("isma.toml");
+            std::fs::write(&path, format!("simulation_backend = \"{value}\"\n")).unwrap();
+            let config = LocalConfig::load(Some(&path));
+            let backend = config.simulation_backend();
+            std::fs::remove_file(&path).unwrap();
+            backend
+        };
+
+        assert_eq!(parse("native"), Some(SimulationBackend::Native));
+        assert_eq!(parse("jvm"), Some(SimulationBackend::Jvm));
+        assert_eq!(parse("NATIVE"), Some(SimulationBackend::Native));
+        assert_eq!(parse("native "), Some(SimulationBackend::Native));
+        assert_eq!(parse(""), None, "blank counts as unset");
+        assert_eq!(
+            parse("quantum"),
+            Some(SimulationBackend::Jvm),
+            "invalid degrades to the default"
+        );
+
+        // No key at all: unset.
+        let path = dir.join("empty.toml");
+        std::fs::write(&path, "compiler = \"x\"\n").unwrap();
+        let config = LocalConfig::load(Some(&path));
+        assert_eq!(config.simulation_backend(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

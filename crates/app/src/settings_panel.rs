@@ -24,12 +24,23 @@ use gpui_kit::{
     App, Context, Div, Entity, IntoElement, Subscription, WeakEntity, Window, div, percentage,
     prelude::*,
 };
-use isma_domain::simulation_parameters::SimulationParameters;
+use isma_domain::{external::dtos::SimulationBackend, simulation_parameters::SimulationParameters};
 
 use crate::state::AppState;
 
 /// Applies one parsed field value to the shared parameters.
 type Apply = fn(&mut SimulationParameters, f64);
+
+/// The backend select's options, in display order.
+const BACKEND_OPTIONS: [&str; 2] = ["JVM", "Native"];
+
+/// The display label of a backend.
+fn backend_label(backend: SimulationBackend) -> &'static str {
+    match backend {
+        SimulationBackend::Jvm => "JVM",
+        SimulationBackend::Native => "Native",
+    }
+}
 
 /// The six numeric fields, one per editable parameter.
 struct Fields {
@@ -44,20 +55,40 @@ struct Fields {
 pub struct SettingsPanel {
     state: Entity<AppState>,
     methods: Entity<SelectState<SearchableVec<String>>>,
+    /// The simulation backend select (JVM | Native); the panel owns the
+    /// choice — the shell reads it on run and on session persist, so the
+    /// select needs no change callback (same as the method select).
+    backend: Entity<SelectState<SearchableVec<String>>>,
     fields: Fields,
-    open_sections: [bool; 3],
+    open_sections: [bool; 4],
     /// Input observers stay registered while the panel lives.
     observers: Vec<Subscription>,
 }
 
 impl SettingsPanel {
-    pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Entity<AppState>,
+        backend: SimulationBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let methods = {
             let parameters = state.read(cx).parameters.clone();
             let names = state.read(cx).methods.clone();
             let selected = names
                 .iter()
                 .position(|name| *name == parameters.integration_method_parameters.selected_method)
+                .map(IndexPath::new);
+            cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx))
+        };
+        let backend = {
+            let names: Vec<String> = BACKEND_OPTIONS
+                .iter()
+                .map(|option| (*option).to_string())
+                .collect();
+            let selected = names
+                .iter()
+                .position(|name| name == backend_label(backend))
                 .map(IndexPath::new);
             cx.new(|cx| SelectState::new(SearchableVec::new(names), selected, window, cx))
         };
@@ -77,8 +108,9 @@ impl SettingsPanel {
         let mut panel = Self {
             state: state.clone(),
             methods,
+            backend,
             fields,
-            open_sections: [true; 3],
+            open_sections: [true; 4],
             observers: Vec::new(),
         };
         panel.observe_fields(cx);
@@ -113,6 +145,20 @@ impl SettingsPanel {
     pub fn selected_method(&self, cx: &App) -> Option<String> {
         self.methods
             .read_with(cx, |methods, _| methods.selected_value().cloned())
+    }
+
+    /// The backend chosen in the select; read on dispatch (run, session
+    /// persist), so the select needs no change callback.
+    pub fn selected_backend(&self, cx: &App) -> SimulationBackend {
+        let label = self
+            .backend
+            .read_with(cx, |select, _| select.selected_value().cloned())
+            .unwrap_or_default();
+        if label == backend_label(SimulationBackend::Native) {
+            SimulationBackend::Native
+        } else {
+            SimulationBackend::Jvm
+        }
     }
 
     /// User edits flow into the shared parameters.
@@ -252,6 +298,18 @@ impl Render for SettingsPanel {
                         "Low border",
                         this.number(&this.fields.low_border, invalid[5], colors),
                     ))
+            }))
+            .child(self.section(cx, 3, "Backend", |this| {
+                v_flex()
+                    .gap_2()
+                    .child(Select::new(&this.backend).w_full())
+                    .child(
+                        Label::new(
+                            "Native simulates the model without the JVM; switching backends recompiles the model.",
+                        )
+                        .text_sm()
+                        .text_color(colors.muted_foreground),
+                    )
             }))
             .into_any_element()
     }
@@ -394,8 +452,9 @@ mod tests {
         });
         let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
         let state_for_view = state.clone();
-        let (panel, _context) =
-            cx.add_window_view(move |window, cx| SettingsPanel::new(state_for_view, window, cx));
+        let (panel, _context) = cx.add_window_view(move |window, cx| {
+            SettingsPanel::new(state_for_view, SimulationBackend::Jvm, window, cx)
+        });
         // Flip the gate so the refresh actually changes a disabled input.
         state.update(cx, |state, _| {
             state
@@ -427,7 +486,9 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
-        let handle = cx.add_window(move |window, cx| SettingsPanel::new(state, window, cx));
+        let handle = cx.add_window(move |window, cx| {
+            SettingsPanel::new(state, SimulationBackend::Jvm, window, cx)
+        });
         let block = cx
             .update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
@@ -456,12 +517,31 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
-        let (panel, context) =
-            cx.add_window_view(move |window, cx| SettingsPanel::new(state.clone(), window, cx));
+        let (panel, context) = cx.add_window_view(move |window, cx| {
+            SettingsPanel::new(state.clone(), SimulationBackend::Jvm, window, cx)
+        });
         let _ = context.draw(
             gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)),
             gpui_kit::size(gpui_kit::px(400.0), gpui_kit::px(800.0)),
             move |_window, _cx| panel.clone().into_any_element(),
         );
+    }
+
+    /// The backend select starts on the backend the shell resolved (config
+    /// layers, stored preference, then the default) and reads back unchanged.
+    #[gpui_kit::test]
+    fn backend_select_starts_on_the_resolved_backend(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        for backend in [SimulationBackend::Jvm, SimulationBackend::Native] {
+            let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+            let (panel, _context) = cx
+                .add_window_view(move |window, cx| SettingsPanel::new(state, backend, window, cx));
+            let selected = panel.read_with(cx, |panel, cx| panel.selected_backend(cx));
+            assert_eq!(selected, backend);
+        }
     }
 }

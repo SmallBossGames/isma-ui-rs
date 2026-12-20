@@ -50,8 +50,14 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   processing" panel, Ctrl+Q): not implemented in either app's code — skipped.
 - **GrIn failure is non-fatal** (log only) and **compiler/runner failures
   surface stderr** in both apps — preserved.
+- **Simulation backend selection** (JVM | native): neither reference has a
+  native backend. This port adds a Backend select (settings panel), the
+  `simulation_backend` config key (`ISMA_SIMULATION_BACKEND`), the optional
+  `runner_native` tool key (`ISMA_RUNNER_NATIVE`), `--target native` compiles,
+  per-backend artifact caching and the `--check-config` native checks (runner,
+  rustc, ABI probe) — extra, recorded.
 
-## Domain layer (`crates/domain`) — done, 33 unit tests
+## Domain layer (`crates/domain`) — done, 48 unit tests
 
 | Feature | Reference | Rust |
 |---|---|---|
@@ -65,17 +71,18 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 | Binary result format (ushort column count + UTF-8 names, big-endian rows, TIME tee) | `ActiveSimulation` | `external/active.rs` |
 | Compiler CLI adapter (source on stdin, exit 0/1 contract, `--validate`) | `LismaCompilerCli` | `external/compiler.rs` |
 | Runner CLI adapter (exact argument order, `--list-methods`) | `SimulationRunnerCli` | `external/runner.rs` |
-| Facade: `.class` caching, run/monitor/download, cancel, shutdown | `CliSimulationFacade` | `external/facade.rs` |
+| Facade: per-backend artifact caching, run/monitor/download, cancel, shutdown; backend dispatch (`--target native`, native runner) | `CliSimulationFacade` | `external/facade.rs` |
+| Native toolchain check: rustc resolution (`ISMA_RUSTC`), compiler ABI probe (`isma_abi_version`) | — (no reference) | `external/native_probe.rs` |
 | Progress coalescing (≥100 ms or ≥0.5 % of span, final time always) | `CliSimulationFacade` | `external/facade.rs` |
 | Cancellation: SIGTERM, 2 s grace, SIGKILL | `CliProcess.terminate` | `external/active.rs` |
 | LSP client: initialize/initialized, didOpen/didChange versioning, semantic-token decode, idempotent didClose, shutdown/exit, 10 s timeout | `LspClient` | `external/lsp.rs` |
 | LSP process transport: `Content-Length` framing, stderr drain, TERM close | `ProcessLspTransport` | `external/lsp_transport.rs` |
 | LSP manager: env resolution, idempotent start, missing-script error | `LspProcessManager` | `external/lsp_manager.rs` |
-| Tool path env resolution (config keys `compiler`, `runner`, `grin`, `lsp` with `ISMA_`-prefixed env overrides) + `<tmp>/isma-ui` work dir | `CliLauncher` | `external/launcher.rs` |
+| Tool path env resolution (config keys `compiler`, `runner`, `runner_native`, `grin`, `lsp`, `simulation_backend` with `ISMA_`-prefixed env overrides) + `<tmp>/isma-ui` work dir | `CliLauncher` | `external/launcher.rs` |
 
 ## App layer (`crates/app`) — status
 
-✅ done · ⚠ partial (gaps listed) · verification: 19 headless view/behavior
+✅ done · ⚠ partial (gaps listed) · verification: 37 headless view/behavior
 tests (`cargo test -p isma-app`), `cargo clippy --all-targets` clean, plus
 launch smoke checks with screenshots of the text editor and the canvas.
 
@@ -86,7 +93,7 @@ launch smoke checks with screenshots of the text editor and the canvas.
 | Toolbar with tooltips (New model, New statechart, Open, Save, Save all, Cut/Copy/Paste, Verify, Store/Load Settings) | `IsmaToolBarView` | ✅ `shell.rs` |
 | Key bindings: Ctrl+N, Ctrl+B, Ctrl+O, Ctrl+S, Ctrl+Shift+S, Ctrl+W, Ctrl+X/C/V, Ctrl+F4, Ctrl+F5 | `MainWindow.axaml` | ✅ `actions.rs` |
 | Tab pane: per-tab close button; text vs blueprint editors | `EditorTabPaneView` | ✅ `shell.rs` |
-| Settings panel: Initials (Start/End/Step), Integration (Method, Accurate+Accuracy, Stable), Event detection (In use, Gamma, Low border) with enable gates | `SettingsPanelView` (post-restructure) | ✅ `settings_panel.rs` |
+| Settings panel: Initials (Start/End/Step), Integration (Method, Accurate+Accuracy, Stable), Event detection (In use, Gamma, Low border) with enable gates; Backend (JVM/Native select — this port's addition) | `SettingsPanelView` (post-restructure) | ✅ `settings_panel.rs` |
 | Error list: collapsed by default; Row / Position / Fragment / Message columns | `ErrorListView` | ✅ `shell.rs` |
 | Process bar: Run button + Tasks popover (In progress with abort; Completed with Show/Export/Remove + details; Failed with error text) | `SimulationProcessBarView`, `TasksPopOverView` | ✅ `shell.rs` |
 | Text editor: LSP highlighting (version counter + stale-snapshot guard), no word wrap, line numbers | `IsmaTextEditor`, `ServerDrivenHighlightingTransformer` | ✅ `editor.rs` + `state.rs`: lazily started `LspProcessManager` (from config key `lsp`), per-edit background token requests with a version counter, stale responses dropped, server tokens painted over the local tokenizer fallback; best-effort like the reference. Tests: stale guard + span/color mapping |

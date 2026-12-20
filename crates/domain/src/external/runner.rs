@@ -1,12 +1,17 @@
 //! Adapter for the standalone simulation runner CLI (Kotlin
 //! `cli/SimulationRunnerCli.kt`).
 //!
-//! Protocol: `--model <class> --start --end --step --method` plus optional
-//! accuracy/stability/event-detection flags. The runner streams the result to
-//! stdout in the ISMA exchange binary format, one row per integration step;
-//! exit 0 is success, exit 1 is failure (`simulation-runner: <message>` on
-//! stderr). `--list-methods` prints the bundled integration method names,
-//! one per line.
+//! Protocol: `--model <artifact> --start --end --step --method` plus
+//! optional accuracy/stability/event-detection flags. The runner streams the
+//! result to stdout in the ISMA exchange binary format, one row per
+//! integration step; exit 0 is success, exit 1 is failure
+//! (`simulation-runner: <message>` on stderr). `--list-methods` prints the
+//! bundled integration method names, one per line.
+//!
+//! The native twin (`simulation-runner-native`) mirrors this CLI exactly —
+//! same flags, same stdout protocol, same exit codes — so the facade can
+//! switch tools per [`SimulationBackend`](crate::external::dtos::SimulationBackend)
+//! without touching the argument plumbing.
 
 use std::process::Stdio;
 
@@ -15,20 +20,28 @@ use crate::external::dtos::RunSimulationParams;
 use crate::external::errors::{CliToolError, ToolError};
 use crate::external::launcher::{CliLauncher, capture_pipe};
 
-const TOOL_NAME: &str = "simulation-runner-cli";
+/// The JVM runner's tool name (the facade passes the native runner's name
+/// for its instance).
+pub const JVM_TOOL_NAME: &str = "simulation-runner-cli";
+/// The native runner's tool name.
+pub const NATIVE_TOOL_NAME: &str = "simulation-runner-native";
 
 pub(crate) struct SimulationRunnerCli {
     launcher: CliLauncher,
+    tool_name: &'static str,
 }
 
 impl SimulationRunnerCli {
-    pub fn new(launcher: CliLauncher) -> Self {
-        Self { launcher }
+    pub fn new(launcher: CliLauncher, tool_name: &'static str) -> Self {
+        Self {
+            launcher,
+            tool_name,
+        }
     }
 
     /// Starts a simulation run and returns a handle to the running process.
     pub fn start(&self, params: &RunSimulationParams) -> Result<ActiveSimulation, ToolError> {
-        ActiveSimulation::start(&self.launcher, TOOL_NAME, &build_arguments(params))
+        ActiveSimulation::start(&self.launcher, self.tool_name, &build_arguments(params))
     }
 
     /// Lists the integration methods bundled with the runner.
@@ -52,9 +65,12 @@ impl SimulationRunnerCli {
         let stdout = stdout_handle.join().unwrap_or_default();
         let stderr = stderr_handle.join().unwrap_or_default();
         if !status.success() {
-            return Err(
-                CliToolError::new(TOOL_NAME, status.code().unwrap_or(-1), stderr.trim()).into(),
-            );
+            return Err(CliToolError::new(
+                self.tool_name,
+                status.code().unwrap_or(-1),
+                stderr.trim(),
+            )
+            .into());
         }
         Ok(stdout
             .split('\n')
@@ -121,6 +137,7 @@ mod tests {
             accuracy: 0.1,
             is_accuracy_in_use: false,
             is_stability_control_in_use: false,
+            backend: crate::external::dtos::SimulationBackend::Jvm,
             compiled_model_id: "/tmp/isma-model.class".to_string(),
             event_detection_gamma: None,
             event_detection_low_border: None,

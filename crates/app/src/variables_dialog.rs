@@ -226,6 +226,7 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::TestAppContext;
+    use isma_domain::external::dtos::SimulationBackend;
 
     use super::*;
 
@@ -256,7 +257,13 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         let (shell, _context) = cx.add_window_view(|window, cx| {
-            ShellView::new(Vec::new(), Default::default(), window, cx)
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                SimulationBackend::Jvm,
+                window,
+                cx,
+            )
         });
         let shell = shell.downgrade();
         let opening = cx.update(|cx| {

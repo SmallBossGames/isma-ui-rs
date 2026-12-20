@@ -5,5 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# Loads the compiled native artifact during the `--check-config` ABI probe
+# (the same dlopen mechanism the native simulation runner uses).
+libloading = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

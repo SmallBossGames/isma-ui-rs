@@ -1,7 +1,9 @@
 //! Error types of the external-tool layer: a CLI tool failing outside its
-//! documented contract, and IO failures.
+//! documented contract, an unresolvable tool path, and IO failures.
 
 use std::{fmt, io};
+
+use crate::external::launcher::ToolConfigError;
 
 /// A CLI tool failed outside its documented contract: an unexpected exit
 /// code or a launch failure (Kotlin `CliToolException`).
@@ -51,6 +53,11 @@ impl std::error::Error for CliToolError {}
 pub enum ToolError {
     Io(io::Error),
     Cli(CliToolError),
+    /// A tool path could not be resolved from the configuration — the same
+    /// error class the config layer raises for a missing tool (e.g. the
+    /// native runner when the `native` backend is selected but
+    /// `ISMA_RUNNER_NATIVE` / `runner_native` is unset).
+    Config(ToolConfigError),
 }
 
 impl fmt::Display for ToolError {
@@ -58,6 +65,7 @@ impl fmt::Display for ToolError {
         match self {
             Self::Io(error) => write!(f, "external tool IO error: {error}"),
             Self::Cli(error) => write!(f, "{error}"),
+            Self::Config(error) => write!(f, "{error}"),
         }
     }
 }
@@ -67,6 +75,7 @@ impl std::error::Error for ToolError {
         match self {
             Self::Io(error) => Some(error),
             Self::Cli(error) => Some(error),
+            Self::Config(error) => Some(error),
         }
     }
 }
@@ -80,5 +89,11 @@ impl From<io::Error> for ToolError {
 impl From<CliToolError> for ToolError {
     fn from(value: CliToolError) -> Self {
         Self::Cli(value)
+    }
+}
+
+impl From<ToolConfigError> for ToolError {
+    fn from(value: ToolConfigError) -> Self {
+        Self::Config(value)
     }
 }

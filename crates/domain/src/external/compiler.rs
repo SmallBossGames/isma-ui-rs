@@ -2,13 +2,15 @@
 //! `cli/LismaCompilerCli.kt`).
 //!
 //! Protocol: LISMA source on stdin. Compile mode — exit 0 puts the compiled
-//! `.class` bytes on stdout, exit 1 puts `row:col:message` diagnostic lines
-//! on stdout. Validate mode (`--validate`) — exit 0 is clean, exit 1 puts
-//! diagnostic lines on stdout. Any other exit code is a tool failure.
+//! artifact bytes on stdout (`.class` for the JVM backend, a Model-ABI-v1
+//! cdylib with `--target native`), exit 1 puts `row:col:message` diagnostic
+//! lines on stdout. Validate mode (`--validate`) — exit 0 is clean, exit 1
+//! puts diagnostic lines on stdout (target-agnostic). Any other exit code is
+//! a tool failure.
 
 use std::{io::Write, process::Stdio};
 
-use crate::external::dtos::{CompilationError, CompilationOutcome};
+use crate::external::dtos::{CompilationError, CompilationOutcome, SimulationBackend};
 use crate::external::errors::{CliToolError, ToolError};
 use crate::external::launcher::{CliLauncher, capture_pipe};
 
@@ -30,10 +32,22 @@ impl LismaCompilerCli {
         Self { launcher }
     }
 
-    /// Compiles LISMA source. Returns the compiled model bytes or the
-    /// diagnostics.
-    pub fn compile(&self, source: &str) -> Result<CompilationOutcome, ToolError> {
-        let run = self.run(&[], source)?;
+    /// Compiles LISMA source for the given backend. Returns the compiled
+    /// model bytes or the diagnostics.
+    ///
+    /// The JVM backend keeps the frozen invocation: no `--target` argument
+    /// at all, so the call is byte-identical to the historical contract (and
+    /// a compiler predating `--target` still works on the default path).
+    pub fn compile(
+        &self,
+        source: &str,
+        backend: SimulationBackend,
+    ) -> Result<CompilationOutcome, ToolError> {
+        let extra_args = match backend {
+            SimulationBackend::Jvm => Vec::new(),
+            SimulationBackend::Native => vec!["--target".to_string(), backend.as_str().to_string()],
+        };
+        let run = self.run(&extra_args, source)?;
         Ok(match run.exit_code {
             0 => CompilationOutcome::Success {
                 compiled_model: run.stdout,
@@ -218,13 +232,13 @@ esac
         ));
         let cli = LismaCompilerCli::new(launcher);
 
-        match cli.compile("good lisma").unwrap() {
+        match cli.compile("good lisma", SimulationBackend::Jvm).unwrap() {
             CompilationOutcome::Success { compiled_model } => {
                 assert_eq!(compiled_model, b"CLASSFILE")
             }
             other => panic!("expected success, got {other:?}"),
         }
-        match cli.compile("BADSRC here").unwrap() {
+        match cli.compile("BADSRC here", SimulationBackend::Jvm).unwrap() {
             CompilationOutcome::Failed { errors } => assert_eq!(
                 errors,
                 vec![
@@ -266,7 +280,7 @@ exit 2
 "#,
         ));
         let cli = LismaCompilerCli::new(launcher);
-        match cli.compile("whatever").unwrap_err() {
+        match cli.compile("whatever", SimulationBackend::Jvm).unwrap_err() {
             ToolError::Cli(error) => {
                 assert_eq!(error.exit_code(), 2);
                 assert_eq!(error.stderr(), "compiler crashed");
@@ -274,5 +288,36 @@ exit 2
             }
             other => panic!("expected a CLI failure, got {other}"),
         }
+    }
+
+    /// The native backend appends `--target native`; the JVM backend keeps
+    /// the frozen invocation with no `--target` argument at all.
+    #[test]
+    fn compile_passes_the_target_flag_per_backend() {
+        let dir = crate::test_support::temp_dir("compiler-target");
+        let log = dir.join("args.log");
+        let launcher_path = crate::test_support::write_script(
+            "compiler-target",
+            "compiler.sh",
+            &format!(
+                r#"
+printf '%s\n' "$@" >> "{}"
+cat > /dev/null
+printf 'BYTES'
+"#,
+                log.display()
+            ),
+        );
+        let cli = LismaCompilerCli::new(CliLauncher::with_path(launcher_path));
+
+        cli.compile("good lisma", SimulationBackend::Jvm).unwrap();
+        cli.compile("good lisma", SimulationBackend::Native)
+            .unwrap();
+
+        let logged_text = std::fs::read_to_string(&log).unwrap();
+        let logged: Vec<&str> = logged_text.lines().collect();
+        // The JVM invocation logs no arguments (frozen default); the native
+        // one logs exactly `--target native`.
+        assert_eq!(logged, vec!["", "--target", "native"]);
     }
 }

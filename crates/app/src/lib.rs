@@ -56,14 +56,22 @@ pub fn run() {
                 .iter()
                 .map(std::path::PathBuf::from)
                 .collect();
+            // The effective simulation backend: an explicit config/env value
+            // wins (the "env always wins" contract), else the settings
+            // panel's stored choice, else the `jvm` default.
+            let backend = local
+                .simulation_backend()
+                .or(preferences.simulation_backend)
+                .unwrap_or_default();
             // Files passed on the command line open on top of the session
             // restore, like an editor invoked with paths. `CliArgs::parse`
             // owns the flag-vs-file rule: a `--`-prefixed argument is a flag.
             let cli_files = cli.files;
             let opening = gpui_kit::open_window(window_options(cx, &preferences), cx, {
                 move |window, cx| {
-                    let shell = cx
-                        .new(move |cx| ShellView::new(methods.clone(), local.clone(), window, cx));
+                    let shell = cx.new(move |cx| {
+                        ShellView::new(methods.clone(), local.clone(), backend, window, cx)
+                    });
                     shell.update(cx, |shell, cx| {
                         shell.restore_session(&session, cx);
                         if !cli_files.is_empty() {
@@ -153,6 +161,8 @@ fn window_options(cx: &App, preferences: &Preferences) -> WindowOptions {
 
 /// The integration methods bundled with the runner; empty when the tools are
 /// not configured, in which case commands surface the missing configuration.
+/// The JVM runner lists them — the native twin's method set is identical by
+/// contract, and the JVM runner is the required tool.
 fn load_methods(local: &config::LocalConfig) -> Vec<String> {
     let Ok(compiler) = local.compiler() else {
         return Vec::new();
@@ -160,7 +170,7 @@ fn load_methods(local: &config::LocalConfig) -> Vec<String> {
     let Ok(runner) = local.runner() else {
         return Vec::new();
     };
-    SimulationServerFacade::new(compiler, runner)
+    SimulationServerFacade::new(compiler, runner, None)
         .get_simulation_methods()
         .unwrap_or_default()
 }

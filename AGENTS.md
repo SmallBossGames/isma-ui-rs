@@ -23,12 +23,18 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
   worker calls `SimulationServerFacade` (compile → run → monitor → download);
   a detached `cx.spawn` polls `try_recv` every `RUN_POLL_INTERVAL` (16 ms) and
   applies events via `dispatch_run_event` → mutates `AppState` → `cx.notify()`.
+  The simulation backend (`jvm` | `native`) comes from the settings panel's
+  Backend select; config/env (`simulation_backend` / `ISMA_SIMULATION_BACKEND`)
+  overrides it at startup. The facade compiles with `--target native` for the
+  native backend and launches `simulation-runner-native`; artifacts are
+  cached per backend (switching recompiles).
+- **External tools** (`lisma-compiler-cli`, `simulation-runner-cli`,
+  `simulation-runner-native`, GrIn, LSP server) run as `std::process::Command`
+  children via `CliLauncher`. No tokio/async anywhere; async UI work is
+  gpui's own `cx.spawn`.
 - **State**: `ShellView` owns `Entity<AppState>`; mutate via
   `state.update(cx, …)` then `cx.notify()`. `Project.body` slots are only as
   fresh as the last `sync_editors` — sync before save.
-- **External tools** (`lisma-compiler-cli`, `simulation-runner-cli`, GrIn,
-  LSP server) run as `std::process::Command` children via `CliLauncher`.
-  No tokio/async anywhere; async UI work is gpui's own `cx.spawn`.
 
 ## Key Directories
 
@@ -37,7 +43,9 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
   `simulation_parameters.rs`, `preferences.rs`, `test_support.rs`.
 - `crates/domain/src/external/` — `facade.rs` (simulation server facade),
   `compiler.rs`/`runner.rs`/`active.rs`/`launcher.rs` (CLI adapters),
-  `lsp.rs`/`lsp_manager.rs`/`lsp_transport.rs`, `dtos.rs`, `errors.rs`.
+  `native_probe.rs` (native-toolchain check: rustc resolution + compiler
+  ABI probe), `lsp.rs`/`lsp_manager.rs`/`lsp_transport.rs`, `dtos.rs`,
+  `errors.rs`.
 - `crates/app/src/` — `main.rs`/`lib.rs` (entry), `shell.rs` (main window +
   all commands), `state.rs`, `actions.rs`, `editor.rs`, `blueprint_canvas.rs`,
   `settings_panel.rs`, `variables_dialog.rs`, `config.rs`, `assets/`.
@@ -52,7 +60,8 @@ cargo test -p isma-domain              # domain unit tests
 cargo test -p isma-app                 # headless UI tests
 cargo clippy --workspace --all-targets # keep at 0 warnings (no CI enforces it)
 cargo fmt --all                        # default style, no rustfmt.toml
-cargo run -- --check-config            # print resolved tool paths; exit 1 if any missing
+cargo run -- --check-config            # print resolved tool paths + native-backend
+                                      # checks (runner, rustc, ABI probe); exit 1 if any missing
 cargo run                              # launch the app (binary: isma-ui)
 ```
 
@@ -143,9 +152,13 @@ recent stable toolchain.
 - Cargo only; gpui-kit 1.0 from workspace deps. The app's dev-dependency
   enables gpui-kit's `test-support` feature — required for headless tests.
 - External tool binaries resolve per tool (config keys `compiler`, `runner`,
-  `grin`, `lsp`; env `ISMA_COMPILER`, `ISMA_RUNNER`, `ISMA_GRIN`, `ISMA_LSP`).
-  Missing tools degrade gracefully: editor keeps local highlighting, Show asks
-  for the GrIn path.
+  `runner_native`, `grin`, `lsp`; env `ISMA_COMPILER`, `ISMA_RUNNER`,
+  `ISMA_RUNNER_NATIVE`, `ISMA_GRIN`, `ISMA_LSP`). Missing tools degrade
+  gracefully: editor keeps local highlighting, Show asks for the GrIn path,
+  a native run without `runner_native` surfaces the config error. The backend
+  key `simulation_backend` (env `ISMA_SIMULATION_BACKEND`) picks `jvm`
+  (default) or `native`; `ISMA_RUSTC` overrides the rustc used by native
+  compiles.
 - Preferences at `~/.config/isma-ui-rs/preferences.json` (XDG) drive session
   restore; user config dir is deliberately separate from the Avalonia app's.
 - Git: branch `master`; commit subjects are single-line, capitalized,
@@ -154,8 +167,8 @@ recent stable toolchain.
 ## Testing & QA
 
 - All tests are inline `#[cfg(test)] mod tests`; there are no `tests/`
-  directories. 41 domain unit tests; 42 app tests (36 `#[gpui_kit::test]`
-  headless + 6 plain). README/parity-checklist counts lag — trust `cargo test`.
+  directories. 48 domain unit tests; 44 app tests (37 `#[gpui_kit::test]`
+  headless + 7 plain). README/parity-checklist counts lag — trust `cargo test`.
 - No test needs real tool binaries: external CLIs are faked with bash scripts
   via `test_support::write_script`; the LSP client uses an in-process
   `FakeTransport`. No xvfb/display needed.

@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::external::dtos::SimulationBackend;
+
 /// Window geometry and maximized state (Kotlin `WindowPreferencesModel`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -26,7 +28,9 @@ pub struct DefaultFilesPreferences {
 }
 
 /// The full preferences document (Kotlin `PreferencesModel`). Field order
-/// matches the reference's serialization.
+/// matches the reference's serialization; the simulation backend is this
+/// port's addition (the references have no native backend) and serializes
+/// last as `simulationBackend`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
@@ -35,6 +39,9 @@ pub struct Preferences {
     /// with struct-level renames; the round-trip test pins it.
     #[serde(rename = "defaultFilesPreferencesModel")]
     pub default_files_preferences_model: DefaultFilesPreferences,
+    /// The simulation backend chosen in the settings panel; `None` when
+    /// never set (the config layers and the `jvm` default apply).
+    pub simulation_backend: Option<SimulationBackend>,
 }
 
 impl Preferences {
@@ -49,8 +56,8 @@ impl Preferences {
 
     /// Writes the compact JSON document (Kotlin `store`). The `expect` is
     /// infallible by construction: every field is a JSON-representable
-    /// value (finite window geometry, booleans, strings), so serialization
-    /// cannot fail.
+    /// value (finite window geometry, booleans, strings, the backend
+    /// enum's two literals), so serialization cannot fail.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         std::fs::write(
             path,
@@ -93,6 +100,7 @@ mod tests {
             default_files_preferences_model: DefaultFilesPreferences {
                 last_opened_project_path: vec!["/home/u/proj.iscm2".to_string()],
             },
+            simulation_backend: Some(SimulationBackend::Native),
         };
         preferences.save(&path).unwrap();
 
@@ -100,7 +108,26 @@ mod tests {
         assert!(text.starts_with("{\"windowPreferences\":"));
         assert!(text.contains("\"isMaximized\":true"));
         assert!(text.contains("\"defaultFilesPreferencesModel\":{\"lastOpenedProjectPath\""));
+        // The backend key follows the camelCase convention and the lowercase
+        // value convention of the config layer / CLI.
+        assert!(text.contains("\"simulationBackend\":\"native\""));
 
         assert_eq!(Preferences::load(&path), preferences);
+    }
+
+    /// A preferences file written before the backend existed (no key) loads
+    /// with `None`, leaving the config layers and the default in charge.
+    #[test]
+    fn legacy_file_without_backend_loads_none() {
+        let dir = crate::test_support::temp_dir("preferences-legacy");
+        let path = dir.join("preferences.json");
+        std::fs::write(
+            &path,
+            "{\"windowPreferences\":{\"height\":1.0},\"defaultFilesPreferencesModel\":{}}",
+        )
+        .unwrap();
+        let preferences = Preferences::load(&path);
+        assert_eq!(preferences.simulation_backend, None);
+        assert_eq!(preferences.window_preferences.height, 1.0);
     }
 }

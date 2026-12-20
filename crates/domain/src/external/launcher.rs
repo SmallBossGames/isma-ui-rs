@@ -84,9 +84,13 @@ where
 }
 
 /// Environment variable for each config key: `ISMA_` plus the key uppercased
-/// (`compiler` -> `ISMA_COMPILER`). The variable always wins over the file.
+/// (`compiler` -> `ISMA_COMPILER`, `runner_native` -> `ISMA_RUNNER_NATIVE`).
+/// The variable always wins over the file.
 pub const COMPILER_ENV: &str = "ISMA_COMPILER";
 pub const RUNNER_ENV: &str = "ISMA_RUNNER";
+/// The native twin of [`RUNNER_ENV`]: the `simulation-runner-native` binary
+/// backing the `native` simulation backend (the bundle launcher exports it).
+pub const RUNNER_NATIVE_ENV: &str = "ISMA_RUNNER_NATIVE";
 pub const GRIN_ENV: &str = "ISMA_GRIN";
 pub const LSP_ENV: &str = "ISMA_LSP";
 
@@ -145,8 +149,9 @@ impl CliLauncher {
 }
 
 /// The shared work directory for tool artifacts: `<tmp>/isma-ui` (Kotlin
-/// `CliWorkDir.root`). Compiled `.class` models and simulation results live
-/// here.
+/// `CliWorkDir.root`). Compiled model artifacts (`.class` for the JVM
+/// backend, a platform shared library for the native one) and simulation
+/// results live here.
 pub fn work_dir() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("isma-ui");
     std::fs::create_dir_all(&dir)?;

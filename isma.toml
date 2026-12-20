@@ -9,5 +9,6 @@
 # anything is missing.
 compiler = ""
 runner = ""
+runner_native = ""
 grin = ""
 lsp = ""
