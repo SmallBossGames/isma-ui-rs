@@ -5,6 +5,7 @@ mod actions;
 mod blueprint_canvas;
 mod config;
 mod editor;
+mod error_dialog;
 mod settings_panel;
 mod shell;
 mod state;

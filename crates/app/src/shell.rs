@@ -50,16 +50,31 @@ use isma_domain::{
 use crate::{
     actions::*,
     settings_panel::SettingsPanel,
-    state::{AppState, Project, Task, TaskStatus},
+    state::{AppState, LiveStats, Project, Task, TaskStatus},
 };
 
 /// Events from the background simulation thread into the UI task.
 enum RunEvent {
     CompileErrors(Vec<ErrorInfo>),
     Failed(String),
-    Started(u64),
-    Progress(f32),
+    Started {
+        simulation_id: u64,
+        /// Run context snapshot (backend, method, range, model path) shown
+        /// in the full-error dialog.
+        context: String,
+    },
+    Progress(RunProgress),
     Finished(Result<(PathBuf, Vec<String>, String), String>),
+}
+
+/// A coalesced progress snapshot of a running simulation: the normalized
+/// position plus the live stats the status bar and task row display.
+struct RunProgress {
+    /// Normalized 0..1 position within the time span.
+    normalized: f32,
+    current_time: f64,
+    end_time: f64,
+    rows: u64,
 }
 
 /// Toolbar commands; the toolbar and the menu dispatch the same actions.
@@ -432,10 +447,32 @@ impl ShellView {
         // the compile target and the runner tool (switching recompiles).
         let backend = self.settings.read(cx).selected_backend(cx);
         let state = self.state.clone();
+        // The task exists from the click: the compile phase is observable
+        // in the tasks popover and the status bar like the simulation
+        // phase, and the elapsed clock starts with the run.
+        let (start_time, end_time) = (
+            parameters.cauchy_initials.start_time,
+            parameters.cauchy_initials.end_time,
+        );
         let task_id = self.state.update(cx, |state, _| {
             state.is_running = true;
             state.status_text = "Compiling...".to_string();
-            state.tasks.len() + 1
+            let task_id = state.tasks.len() + 1;
+            state.tasks.push(Task {
+                id: task_id,
+                progress: 0.0,
+                simulation_id: None,
+                status: TaskStatus::InProgress,
+                details_open: false,
+                live: Some(LiveStats {
+                    current_time: start_time,
+                    end_time,
+                    rows: 0,
+                    started: Instant::now(),
+                }),
+                context: None,
+            });
+            task_id
         });
         let (event_tx, event_rx) = std::sync::mpsc::channel::<RunEvent>();
         std::thread::spawn(move || {
@@ -492,6 +529,25 @@ impl ShellView {
         };
         facade.cancel_simulation(simulation_id);
         self.set_status("Cancelling...".into(), cx);
+    }
+
+    /// Opens the full-error dialog of a failed task: the complete failure
+    /// text (tool, exit code, the runner's stderr) plus the run context.
+    fn show_error(&mut self, task_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let failed = self
+            .state
+            .read(cx)
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| match &task.status {
+                TaskStatus::Failed(message) => Some((message.clone(), task.context.clone())),
+                _ => None,
+            });
+        let Some((message, context)) = failed else {
+            return;
+        };
+        crate::error_dialog::open(window, task_id, message, context, cx);
     }
 
     fn remove_task(&mut self, task_id: usize, cx: &mut Context<Self>) {
@@ -947,6 +1003,10 @@ fn run_thread(
     backend: SimulationBackend,
     event_tx: std::sync::mpsc::Sender<RunEvent>,
 ) {
+    // The wall clock of the whole task: compile, launch and simulation. The
+    // statistics block reports it (it used to be captured after the monitor
+    // returned, so it always read ~0 ms).
+    let run_started = Instant::now();
     let compiled = match facade.compile_model(&model.full_text, backend) {
         Ok(result) if result.errors.is_empty() => result,
         Ok(result) => {
@@ -964,6 +1024,8 @@ fn run_thread(
             return;
         }
     };
+    // The context borrows the model id before `run_params` moves it.
+    let context = run_context(&parameters, backend, &compiled.model_id);
     let params = run_params(&parameters, backend, compiled.model_id);
     let simulation_id = match facade.run_simulation(&params) {
         Ok(id) => id,
@@ -972,19 +1034,32 @@ fn run_thread(
             return;
         }
     };
-    let _ = event_tx.send(RunEvent::Started(simulation_id));
+    let _ = event_tx.send(RunEvent::Started {
+        simulation_id,
+        context,
+    });
     let span = params.end_time - params.start_time;
     let progress_tx = event_tx.clone();
+    let mut last_rows = 0u64;
+    // The monitor closure is `move`: it moves the reference, not the
+    // counter, so the final row count survives the stream for the
+    // statistics block.
+    let last_rows_ref = &mut last_rows;
     facade.monitor_simulation(simulation_id, move |progress| {
         let normalized = if span > 0.0 {
             ((progress.current_time - params.start_time) / span).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let _ = progress_tx.send(RunEvent::Progress(normalized as f32));
+        *last_rows_ref = progress.rows_streamed;
+        let _ = progress_tx.send(RunEvent::Progress(RunProgress {
+            normalized: normalized as f32,
+            current_time: progress.current_time,
+            end_time: progress.end_time,
+            rows: progress.rows_streamed,
+        }));
     });
-    let started = Instant::now();
-    let details = run_details(&parameters, backend, started);
+    let details = run_details(&parameters, backend, run_started, last_rows);
     let result = facade
         .download_result_to_cache(simulation_id)
         .map(|cached| (cached.file, cached.column_names, details))
@@ -992,15 +1067,16 @@ fn run_thread(
     let _ = event_tx.send(RunEvent::Finished(result));
 }
 
-/// The completed task's statistics block: the integration setup that ran
-/// plus the wall time of the run.
+/// The completed task's statistics block: the integration setup that ran,
+/// the streamed row count and the wall time of the whole task.
 fn run_details(
     parameters: &SimulationParameters,
     backend: SimulationBackend,
     started: Instant,
+    rows: u64,
 ) -> String {
     format!(
-        "Backend: {backend}\nCauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nTime: {} ms",
+        "Backend: {backend}\nCauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nRows: {rows}\nTime: {} ms",
         crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
@@ -1008,6 +1084,22 @@ fn run_details(
         crate::settings_panel::format_number(parameters.integration_method_parameters.accuracy),
         parameters.integration_method_parameters.is_stable_in_use,
         started.elapsed().as_millis(),
+    )
+}
+
+/// The run context snapshot stored on the task: what ran, on which backend,
+/// over which interval — the full-error dialog shows it above the message.
+fn run_context(
+    parameters: &SimulationParameters,
+    backend: SimulationBackend,
+    model_id: &str,
+) -> String {
+    format!(
+        "Backend: {backend}\nMethod: {}\nCauchy: {}..{} step {}\nModel: {model_id}",
+        parameters.integration_method_parameters.selected_method,
+        crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
+        crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
+        crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
     )
 }
 
@@ -1028,20 +1120,25 @@ fn dispatch_run_event(state: &mut AppState, task_id: usize, event: RunEvent) -> 
             finish_task(state, task_id, Err(message));
             true
         }
-        RunEvent::Started(simulation_id) => {
-            state.tasks.push(Task {
-                id: task_id,
-                progress: 0.0,
-                simulation_id: Some(simulation_id),
-                status: TaskStatus::InProgress,
-                details_open: false,
-            });
+        RunEvent::Started {
+            simulation_id,
+            context,
+        } => {
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == task_id) {
+                task.simulation_id = Some(simulation_id);
+                task.context = Some(context);
+            }
             state.status_text = "Running...".to_string();
             false
         }
         RunEvent::Progress(progress) => {
             if let Some(task) = state.tasks.iter_mut().find(|task| task.id == task_id) {
-                task.progress = progress;
+                task.progress = progress.normalized;
+                if let Some(live) = task.live.as_mut() {
+                    live.current_time = progress.current_time;
+                    live.end_time = progress.end_time;
+                    live.rows = progress.rows;
+                }
             }
             false
         }
@@ -1127,6 +1224,14 @@ fn run_state_cluster(
                         .into_any_element()
                 }),
             ]);
+            if let Some(live) = task.live.as_ref() {
+                cluster.extend(vec![
+                    Label::new(format_run_stats(live))
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element(),
+                ]);
+            }
         } else {
             cluster.extend(vec![
                 Spinner::new().into_any_element(),
@@ -1235,7 +1340,7 @@ fn in_progress_row(
     let id = task.id;
     let abort_shell = shell.clone();
     let phase = task_phase(task);
-    v_flex()
+    let mut row = v_flex()
         .gap_1()
         .child(
             h_flex()
@@ -1262,7 +1367,15 @@ fn in_progress_row(
         .child(
             // Percent scale, as above; a raw fraction would render a ~0% bar.
             Progress::new(("task-progress", id)).value(task.progress * 100.0),
-        )
+        );
+    if let Some(live) = task.live.as_ref() {
+        row = row.child(
+            Label::new(format_run_stats(live))
+                .text_sm()
+                .text_color(colors.muted_foreground),
+        );
+    }
+    row
 }
 
 /// One completed task row: title plus details toggle, Show, Export and Remove.
@@ -1358,6 +1471,7 @@ fn failed_row(
         _ => String::new(),
     };
     let remove_shell = shell.clone();
+    let error_shell = shell.clone();
     h_flex()
         .items_center()
         .gap_2()
@@ -1370,6 +1484,18 @@ fn failed_row(
                 .overflow_x_hidden(),
         )
         .child(
+            Button::new(("error-details", id))
+                .label("Details…")
+                .tooltip("Show the full simulation error")
+                .ghost()
+                .compact()
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let _ = error_shell.update(cx, |shell, cx| {
+                        shell.show_error(id, window, cx);
+                    });
+                }),
+        )
+        .child(
             Button::new(("remove-task", id))
                 .label("Remove")
                 .ghost()
@@ -1379,6 +1505,34 @@ fn failed_row(
                     let _ = remove_shell.update(cx, |shell, cx| shell.remove_task(id, cx));
                 }),
         )
+}
+
+/// The live stats line of an in-progress run: position in model time, rows
+/// streamed, throughput and wall elapsed — the numbers that tell whether a
+/// run is moving and how fast.
+fn format_run_stats(live: &LiveStats) -> String {
+    let elapsed = live.started.elapsed().as_secs_f64();
+    let mut parts = vec![format!(
+        "t {} / {}",
+        format_model_time(live.current_time),
+        format_model_time(live.end_time),
+    )];
+    parts.push(format!("{} rows", live.rows));
+    if elapsed > 0.05 && live.rows > 0 {
+        parts.push(format!("{:.0} rows/s", live.rows as f64 / elapsed));
+    }
+    parts.push(format!("{:.1} s", elapsed));
+    parts.join(" · ")
+}
+
+/// Model-time formatting: whole values keep the runner's `x.0` style,
+/// fractional values are rounded to 4 decimals (progress times are dense).
+fn format_model_time(value: f64) -> String {
+    if value.fract() == 0.0 {
+        crate::settings_panel::format_number(value)
+    } else {
+        format!("{value:.4}")
+    }
 }
 
 /// Single-line truncation with a real ellipsis character.
@@ -1624,14 +1778,18 @@ impl Render for ShellView {
 }
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, time::Duration};
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     use gpui_kit::{IntoElement, TestAppContext, point, px, size};
 
     use super::{
-        PROMPT_STALL_TIMEOUT, ShellView, ellipsis, prompt_paths_result, prompt_stalled_message,
+        PROMPT_STALL_TIMEOUT, RunEvent, RunProgress, ShellView, dispatch_run_event, ellipsis,
+        format_model_time, format_run_stats, prompt_paths_result, prompt_stalled_message,
     };
-    use crate::state::{Task, TaskStatus};
+    use crate::state::{AppState, LiveStats, Task, TaskStatus};
     use isma_domain::external::dtos::SimulationBackend;
 
     #[test]
@@ -1666,6 +1824,13 @@ mod tests {
                         simulation_id: Some(7),
                         status: TaskStatus::InProgress,
                         details_open: false,
+                        live: Some(LiveStats {
+                            current_time: 5.0,
+                            end_time: 10.0,
+                            rows: 42,
+                            started: Instant::now(),
+                        }),
+                        context: None,
                     },
                     Task {
                         id: 2,
@@ -1677,6 +1842,8 @@ mod tests {
                             details: "120 steps".into(),
                         },
                         details_open: false,
+                        live: None,
+                        context: None,
                     },
                     Task {
                         id: 3,
@@ -1684,6 +1851,8 @@ mod tests {
                         simulation_id: None,
                         status: TaskStatus::Failed("runner exited".into()),
                         details_open: false,
+                        live: None,
+                        context: Some("Backend: jvm\nMethod: euler".into()),
                     },
                 ];
                 state.tasks_open = true;
@@ -1869,5 +2038,84 @@ mod tests {
         let projects = shell.read_with(cx, |shell, cx| shell.state.read(cx).projects.len());
         assert_eq!(projects, 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The run lifecycle events drive the task's live observability fields:
+    /// Started flips the phase and stores the context, Progress refreshes
+    /// the stats, and every outcome closes the run.
+    #[test]
+    fn dispatch_run_event_tracks_live_stats() {
+        let mut state = AppState::default();
+        state.tasks.push(Task {
+            id: 1,
+            progress: 0.0,
+            simulation_id: None,
+            status: TaskStatus::InProgress,
+            details_open: false,
+            live: Some(LiveStats {
+                current_time: 0.0,
+                end_time: 10.0,
+                rows: 0,
+                started: Instant::now(),
+            }),
+            context: None,
+        });
+        assert!(!dispatch_run_event(
+            &mut state,
+            1,
+            RunEvent::Started {
+                simulation_id: 7,
+                context: "Backend: jvm".into(),
+            },
+        ));
+        assert!(!dispatch_run_event(
+            &mut state,
+            1,
+            RunEvent::Progress(RunProgress {
+                normalized: 0.5,
+                current_time: 5.0,
+                end_time: 10.0,
+                rows: 42,
+            }),
+        ));
+        let task = &state.tasks[0];
+        assert_eq!(task.simulation_id, Some(7));
+        assert_eq!(task.context.as_deref(), Some("Backend: jvm"));
+        assert_eq!(task.progress, 0.5);
+        let live = task.live.as_ref().unwrap();
+        assert_eq!(live.current_time, 5.0);
+        assert_eq!(live.rows, 42);
+        assert!(dispatch_run_event(
+            &mut state,
+            1,
+            RunEvent::Failed("boom".into())
+        ));
+        assert!(matches!(state.tasks[0].status, TaskStatus::Failed(_)));
+    }
+
+    /// The live stats line reads like a status line: position, rows,
+    /// throughput, elapsed.
+    #[test]
+    fn run_stats_format_reads_like_a_status_line() {
+        let live = LiveStats {
+            current_time: 5.0,
+            end_time: 10.0,
+            rows: 1234,
+            started: Instant::now() - Duration::from_secs(2),
+        };
+        let stats = format_run_stats(&live);
+        assert!(
+            stats.starts_with("t 5.0 / 10.0 · 1234 rows · "),
+            "stats: {stats}"
+        );
+        assert!(stats.contains("617 rows/s"), "stats: {stats}");
+        assert!(stats.ends_with(" s"), "stats: {stats}");
+    }
+
+    #[test]
+    fn model_time_formats_whole_and_fractional() {
+        assert_eq!(format_model_time(10.0), "10.0");
+        assert_eq!(format_model_time(0.0), "0.0");
+        assert_eq!(format_model_time(0.5), "0.5000");
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Reads the runner's stdout (the ISMA exchange binary format) on a
 //! background thread, tees every byte into a result file and exposes the
-//! TIME column of each streamed row for progress tracking.
+//! TIME column and the cumulative row count of each streamed row for
+//! progress tracking and live run observability.
 
 use std::{
     fs::File,
@@ -26,7 +27,9 @@ const SOURCE_BUFFER_SIZE: usize = 32 * 1024;
 const SINK_BUFFER_SIZE: usize = 8 * 1024;
 
 enum StreamEvent {
-    Time(f64),
+    /// A streamed row: its TIME value and the cumulative row count (the
+    /// throughput signal for live run observability).
+    Time(f64, u64),
     End,
     /// The result sink failed mid-run (e.g. a full filesystem): the stream
     /// cannot continue, and the failure must surface instead of freezing
@@ -89,12 +92,13 @@ impl ActiveSimulation {
         })
     }
 
-    /// Blocks until the next TIME value of an integration step is available.
-    /// Returns `None` when the stream has ended (the run finished or was
-    /// cancelled) — there is no exception-based completion.
-    pub fn take_time(&self) -> Option<f64> {
+    /// Blocks until the next integration step is available: its TIME value
+    /// and the cumulative row count. Returns `None` when the stream has
+    /// ended (the run finished or was cancelled) — there is no
+    /// exception-based completion.
+    pub fn take_progress(&self) -> Option<(f64, u64)> {
         match self.times.lock().expect("times lock").recv() {
-            Ok(StreamEvent::Time(time)) => Some(time),
+            Ok(StreamEvent::Time(time, rows)) => Some((time, rows)),
             Ok(StreamEvent::End) => None,
             Ok(StreamEvent::Failed(message)) => {
                 *self.error.lock().expect("error lock") = Some(message);
@@ -102,6 +106,13 @@ impl ActiveSimulation {
             }
             Err(_) => None,
         }
+    }
+
+    /// Blocks until the next TIME value of an integration step is available.
+    /// Returns `None` when the stream has ended (the run finished or was
+    /// cancelled) — there is no exception-based completion.
+    pub fn take_time(&self) -> Option<f64> {
+        self.take_progress().map(|(time, _)| time)
     }
 
     /// Waits for the run to finish and returns the result. Fails when the
@@ -164,9 +175,9 @@ impl ActiveSimulation {
 }
 
 /// Tees the runner's stdout into the result file while parsing rows; sends
-/// each row's TIME value for progress tracking. A sink failure ends the
-/// stream with [`StreamEvent::Failed`] so the run fails honestly instead of
-/// freezing progress over a truncated result.
+/// each row's TIME value and the cumulative row count for progress tracking.
+/// A sink failure ends the stream with [`StreamEvent::Failed`] so the run
+/// fails honestly instead of freezing progress over a truncated result.
 fn stream_result<W: Write>(
     source: impl Read,
     sink: W,
@@ -199,12 +210,14 @@ fn stream_result<W: Write>(
         // writing each 8-byte double straight to the file back-pressures the
         // pipe and stalls the runner.
         let mut row = vec![0u8; column_count as usize * 8];
+        let mut rows = 0u64;
         loop {
             if !read_exact_tee(&mut input, &mut sink, &mut row)? {
                 break; // clean end of stream, or a truncated partial row
             }
+            rows += 1;
             let time = f64::from_be_bytes(row[..8].try_into().expect("8 bytes"));
-            if times_tx.send(StreamEvent::Time(time)).is_err() {
+            if times_tx.send(StreamEvent::Time(time, rows)).is_err() {
                 break; // the handle is gone
             }
         }
@@ -360,6 +373,34 @@ mod tests {
         let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
 
         assert_eq!(simulation.take_time(), Some(1.25));
+        assert_eq!(simulation.take_time(), None);
+    }
+
+    /// The row counter is cumulative: every step reports its index, so the
+    /// UI can show rows/s throughput while the run streams.
+    #[test]
+    fn reports_cumulative_row_counts() {
+        let dir = crate::test_support::temp_dir("active-row-count");
+        let payload = dir.join("payload.bin");
+        let mut bytes = vec![0u8, 1, 0, 4];
+        bytes.extend_from_slice(b"TIME");
+        for time in [0.5f64, 1.0, 1.5] {
+            bytes.extend_from_slice(&time.to_be_bytes());
+        }
+        std::fs::write(&payload, bytes).unwrap();
+        let script = crate::test_support::write_script(
+            "active-row-count",
+            "runner.sh",
+            &format!("cat '{}'", payload.display()),
+        );
+        let launcher = CliLauncher::with_path(script);
+        let simulation = ActiveSimulation::start(&launcher, "simulation-runner-cli", &[]).unwrap();
+
+        assert_eq!(simulation.take_progress(), Some((0.5, 1)));
+        assert_eq!(simulation.take_progress(), Some((1.0, 2)));
+        assert_eq!(simulation.take_progress(), Some((1.5, 3)));
+        assert_eq!(simulation.take_progress(), None);
+        // take_time stays the time-only view of the same (now drained) stream.
         assert_eq!(simulation.take_time(), None);
     }
 

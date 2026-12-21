@@ -6,6 +6,9 @@ pub struct SimulationProgress {
     pub start_time: f64,
     pub end_time: f64,
     pub current_time: f64,
+    /// Rows streamed so far — one per integration step. The throughput
+    /// signal for live run observability.
+    pub rows_streamed: u64,
 }
 
 /// One row of the error list (Kotlin `ErrorInfo`): the diagnostic position

@@ -56,8 +56,20 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   `runner_native` tool key (`ISMA_RUNNER_NATIVE`), `--target native` compiles,
   per-backend artifact caching and the `--check-config` native checks (runner,
   rustc, ABI probe) — extra, recorded.
+- **Live run observability**: neither reference shows run progress beyond a
+  plain bar. This port renders live stats for the in-flight task — model
+  time `t current / end`, streamed rows, rows/s throughput and wall elapsed —
+  in the status bar and the tasks popover; the task now exists from the Run
+  click (the compile phase is observable too, and the elapsed clock covers
+  it), and the completed task's statistics block gains a `Rows` line with a
+  real wall time (it used to be captured after the monitor returned and
+  always read ~0 ms) — extra, recorded.
+- **Full-error dialog**: failed tasks keep the one-line excerpt but gain a
+  "Details…" button opening a scrollable dialog with the complete failure
+  text (tool, exit code, the runner's stderr — uncropped in both axes) plus
+  the run context (backend, method, range, model path) — extra, recorded.
 
-## Domain layer (`crates/domain`) — done, 48 unit tests
+## Domain layer (`crates/domain`) — done, 49 unit tests
 
 | Feature | Reference | Rust |
 |---|---|---|
@@ -68,12 +80,12 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 | Preferences model, tolerant load, indented save | `PreferencesProvider` | `preferences.rs` |
 | Project extensions (`.im` legacy error, `.im2`, `.iscm2`, unknown → text) | `FileExtensions`, `ProjectFileService` | `project.rs` |
 | Error/compile DTOs, `SimulationPoint`, `MetricData`, progress | domain models/dtos | `models.rs`, `external/dtos.rs` |
-| Binary result format (ushort column count + UTF-8 names, big-endian rows, TIME tee) | `ActiveSimulation` | `external/active.rs` |
+| Binary result format (ushort column count + UTF-8 names, big-endian rows, TIME tee + cumulative row count) | `ActiveSimulation` | `external/active.rs` |
 | Compiler CLI adapter (source on stdin, exit 0/1 contract, `--validate`) | `LismaCompilerCli` | `external/compiler.rs` |
 | Runner CLI adapter (exact argument order, `--list-methods`) | `SimulationRunnerCli` | `external/runner.rs` |
 | Facade: per-backend artifact caching, run/monitor/download, cancel, shutdown; backend dispatch (`--target native`, native runner) | `CliSimulationFacade` | `external/facade.rs` |
 | Native toolchain check: rustc resolution (`ISMA_RUSTC`), compiler ABI probe (`isma_abi_version`) | — (no reference) | `external/native_probe.rs` |
-| Progress coalescing (≥100 ms or ≥0.5 % of span, final time always) | `CliSimulationFacade` | `external/facade.rs` |
+| Progress coalescing (≥100 ms or ≥0.5 % of span, final time always; each update carries the cumulative row count) | `CliSimulationFacade` | `external/facade.rs` |
 | Cancellation: SIGTERM, 2 s grace, SIGKILL | `CliProcess.terminate` | `external/active.rs` |
 | LSP client: initialize/initialized, didOpen/didChange versioning, semantic-token decode, idempotent didClose, shutdown/exit, 10 s timeout | `LspClient` | `external/lsp.rs` |
 | LSP process transport: `Content-Length` framing, stderr drain, TERM close | `ProcessLspTransport` | `external/lsp_transport.rs` |
@@ -82,7 +94,7 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 
 ## App layer (`crates/app`) — status
 
-✅ done · ⚠ partial (gaps listed) · verification: 37 headless view/behavior
+✅ done · ⚠ partial (gaps listed) · verification: 38 headless view/behavior
 tests (`cargo test -p isma-app`), `cargo clippy --all-targets` clean, plus
 launch smoke checks with screenshots of the text editor and the canvas.
 
@@ -95,7 +107,7 @@ launch smoke checks with screenshots of the text editor and the canvas.
 | Tab pane: per-tab close button; text vs blueprint editors | `EditorTabPaneView` | ✅ `shell.rs` |
 | Settings panel: Initials (Start/End/Step), Integration (Method, Accurate+Accuracy, Stable), Event detection (In use, Gamma, Low border) with enable gates; Backend (JVM/Native select — this port's addition) | `SettingsPanelView` (post-restructure) | ✅ `settings_panel.rs` |
 | Error list: collapsed by default; Row / Position / Fragment / Message columns | `ErrorListView` | ✅ `shell.rs` |
-| Process bar: Run button + Tasks popover (In progress with abort; Completed with Show/Export/Remove + details; Failed with error text) | `SimulationProcessBarView`, `TasksPopOverView` | ✅ `shell.rs` |
+| Process bar: Run button + Tasks popover (In progress with live run stats and abort; Completed with Show/Export/Remove + details; Failed with error excerpt + "Details…" full-error dialog) | `SimulationProcessBarView`, `TasksPopOverView` | ✅ `shell.rs` + `error_dialog.rs` |
 | Text editor: LSP highlighting (version counter + stale-snapshot guard), no word wrap, line numbers | `IsmaTextEditor`, `ServerDrivenHighlightingTransformer` | ✅ `editor.rs` + `state.rs`: lazily started `LspProcessManager` (from config key `lsp`), per-edit background token requests with a version counter, stale responses dropped, server tokens painted over the local tokenizer fallback; best-effort like the reference. Tests: stale guard + span/color mapping |
 | Blueprint canvas: modes (idle/add-transition/remove-state/remove-transition), two-click transitions, loops, drag with threshold and ≥0 clamp, inline rename with cascade, arrowhead popover, Main/init protected | `IsmaBlueprintEditor` | ✅ `blueprint_canvas.rs`: mode toolbar (Add state + three toggles with the reference's button labels), two-click transitions and loops, remove-state/remove-transition with reference cascade, inline rename with cascade + uniqueness, alias/predicate popover on arrow click, drag threshold, Main/init protected. Tests: mode flows, cascade, default names |
 | Project lifecycle: open/save/save-as/save-all/close/close-all, session restore from preferences, exit capture | `ProjectService` | ✅ `shell.rs`, `state.rs` |

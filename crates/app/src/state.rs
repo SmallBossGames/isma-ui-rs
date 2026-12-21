@@ -2,7 +2,7 @@
 //! error list and task tracking. One owner for the shell's views; commands
 //! mutate it through [`AppState`].
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use gpui_kit::{App, AppContext, Entity};
 use isma_domain::{
@@ -62,6 +62,17 @@ impl Project {
     }
 }
 
+/// Live observability stats of an in-progress run, refreshed by progress
+/// events: where the simulation is in model time, how much it has streamed,
+/// and when the run started (wall clock, for the elapsed display).
+#[derive(Clone)]
+pub struct LiveStats {
+    pub current_time: f64,
+    pub end_time: f64,
+    pub rows: u64,
+    pub started: Instant,
+}
+
 /// One tracked simulation task: the reference's tasks popover entries.
 #[derive(Clone)]
 pub struct Task {
@@ -72,6 +83,12 @@ pub struct Task {
     pub status: TaskStatus,
     /// Whether the completed task's statistics block is expanded.
     pub details_open: bool,
+    /// Live run stats, present from task creation (the compile phase counts
+    /// too) until the run ends.
+    pub live: Option<LiveStats>,
+    /// Run context snapshot (backend, method, range, model path) for the
+    /// full-error dialog; set once the simulation starts.
+    pub context: Option<String>,
 }
 
 #[derive(Clone)]

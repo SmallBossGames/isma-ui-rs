@@ -48,7 +48,8 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
   `errors.rs`.
 - `crates/app/src/` — `main.rs`/`lib.rs` (entry), `shell.rs` (main window +
   all commands), `state.rs`, `actions.rs`, `editor.rs`, `blueprint_canvas.rs`,
-  `settings_panel.rs`, `variables_dialog.rs`, `config.rs`, `assets/`.
+  `settings_panel.rs`, `variables_dialog.rs`, `error_dialog.rs`, `config.rs`,
+  `assets/`.
 - `docs/parity-checklist.md` — parity status + deviation log.
 
 ## Development Commands
@@ -167,8 +168,8 @@ recent stable toolchain.
 ## Testing & QA
 
 - All tests are inline `#[cfg(test)] mod tests`; there are no `tests/`
-  directories. 48 domain unit tests; 44 app tests (37 `#[gpui_kit::test]`
-  headless + 7 plain). README/parity-checklist counts lag — trust `cargo test`.
+  directories. 49 domain unit tests; 48 app tests (38 `#[gpui_kit::test]`
+  headless + 10 plain). README/parity-checklist counts lag — trust `cargo test`.
 - No test needs real tool binaries: external CLIs are faked with bash scripts
   via `test_support::write_script`; the LSP client uses an in-process
   `FakeTransport`. No xvfb/display needed.

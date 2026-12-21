@@ -148,9 +148,10 @@ impl SimulationServerFacade {
     /// Blocks until the simulation stream ends, invoking `on_progress` with
     /// coalesced updates — at most one per [`MIN_PROGRESS_INTERVAL_NS`] or
     /// [`MIN_PROGRESS_DELTA`] of the time span. The runner emits one row per
-    /// integration step, and reporting every row would flood the UI. The
-    /// final time is always reported. Intended to run on a background thread;
-    /// the caller owns the thread.
+    /// integration step, and reporting every row would flood the UI. Each
+    /// update carries the current model time and the cumulative row count.
+    /// The final time is always reported. Intended to run on a background
+    /// thread; the caller owns the thread.
     pub fn monitor_simulation<F>(&self, simulation_id: u64, mut on_progress: F)
     where
         F: FnMut(SimulationProgress),
@@ -170,8 +171,10 @@ impl SimulationServerFacade {
 
         // Blocking pull from the runner stream — stream completion surfaces
         // as the end of the stream, never as an exception.
-        while let Some(time) = simulation.take_time() {
+        let mut pending_rows = 0u64;
+        while let Some((time, rows)) = simulation.take_progress() {
             pending = time;
+            pending_rows = rows;
             has_pending = true;
             let normalized = (pending - entry.start_time) / span;
             let now = SystemTime::now()
@@ -191,6 +194,7 @@ impl SimulationServerFacade {
                 start_time: entry.start_time,
                 end_time: entry.end_time,
                 current_time: pending,
+                rows_streamed: pending_rows,
             });
         }
 
@@ -201,6 +205,7 @@ impl SimulationServerFacade {
                 start_time: entry.start_time,
                 end_time: entry.end_time,
                 current_time: pending,
+                rows_streamed: pending_rows,
             });
         }
     }
@@ -426,8 +431,14 @@ cat "__PAYLOAD__"
             .unwrap();
 
         let mut times = Vec::new();
-        facade.monitor_simulation(id, |progress| times.push(progress.current_time));
+        let mut rows = Vec::new();
+        facade.monitor_simulation(id, |progress| {
+            times.push(progress.current_time);
+            rows.push(progress.rows_streamed);
+        });
         assert_eq!(times, vec![0.0, 1.0]);
+        // The two-row payload reports its cumulative row counts.
+        assert_eq!(rows, vec![1, 2]);
 
         let result = facade.download_result_to_cache(id).unwrap();
         assert_eq!(result.column_names, ["TIME", "DE_x", "f0"]);
