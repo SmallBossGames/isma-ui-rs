@@ -1024,6 +1024,10 @@ fn run_thread(
             return;
         }
     };
+    // The compile phase's share of the wall clock, taken before the run
+    // starts so the statistics block can split the total into compile and
+    // simulation — the time the simulation itself took to complete.
+    let compile_elapsed = run_started.elapsed();
     // The context borrows the model id before `run_params` moves it.
     let context = run_context(&parameters, backend, &compiled.model_id);
     let params = run_params(&parameters, backend, compiled.model_id);
@@ -1059,7 +1063,13 @@ fn run_thread(
             rows: progress.rows_streamed,
         }));
     });
-    let details = run_details(&parameters, backend, run_started, last_rows);
+    let details = run_details(
+        &parameters,
+        backend,
+        run_started,
+        compile_elapsed,
+        last_rows,
+    );
     let result = facade
         .download_result_to_cache(simulation_id)
         .map(|cached| (cached.file, cached.column_names, details))
@@ -1068,22 +1078,30 @@ fn run_thread(
 }
 
 /// The completed task's statistics block: the integration setup that ran,
-/// the streamed row count and the wall time of the whole task.
+/// the streamed row count and the wall time — split into the compile phase
+/// and the simulation itself, so the time the simulation took to complete
+/// is explicit. (The old single total was captured after the monitor
+/// returned and always read ~0 ms.)
 fn run_details(
     parameters: &SimulationParameters,
     backend: SimulationBackend,
     started: Instant,
+    compile: Duration,
     rows: u64,
 ) -> String {
+    let total = started.elapsed();
+    let simulation = total.saturating_sub(compile);
     format!(
-        "Backend: {backend}\nCauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nRows: {rows}\nTime: {} ms",
+        "Backend: {backend}\nCauchy: {}..{} step {}\nMethod: {} accuracy {} stable {}\nRows: {rows}\nTime: {} ms total (compile {} ms, simulation {} ms)",
         crate::settings_panel::format_number(parameters.cauchy_initials.start_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.end_time),
         crate::settings_panel::format_number(parameters.cauchy_initials.initial_step),
         parameters.integration_method_parameters.selected_method,
         crate::settings_panel::format_number(parameters.integration_method_parameters.accuracy),
         parameters.integration_method_parameters.is_stable_in_use,
-        started.elapsed().as_millis(),
+        total.as_millis(),
+        compile.as_millis(),
+        simulation.as_millis(),
     )
 }
 
@@ -1788,6 +1806,7 @@ mod tests {
     use super::{
         PROMPT_STALL_TIMEOUT, RunEvent, RunProgress, ShellView, dispatch_run_event, ellipsis,
         format_model_time, format_run_stats, prompt_paths_result, prompt_stalled_message,
+        run_details,
     };
     use crate::state::{AppState, LiveStats, Task, TaskStatus};
     use isma_domain::external::dtos::SimulationBackend;
@@ -2117,5 +2136,37 @@ mod tests {
         assert_eq!(format_model_time(10.0), "10.0");
         assert_eq!(format_model_time(0.0), "0.0");
         assert_eq!(format_model_time(0.5), "0.5000");
+    }
+
+    /// The statistics block reports the wall time split into compile and
+    /// simulation: the total never reads ~0 (the old bug) and the parts add
+    /// up exactly.
+    #[test]
+    fn run_details_report_the_split_wall_time() {
+        let parameters = AppState::default().parameters;
+        let details = run_details(
+            &parameters,
+            isma_domain::external::dtos::SimulationBackend::Jvm,
+            Instant::now() - Duration::from_millis(2000),
+            Duration::from_millis(200),
+            42,
+        );
+        assert!(details.starts_with("Backend: jvm\nCauchy:"), "{details}");
+        assert!(details.contains("Rows: 42\nTime: "), "{details}");
+        // "Time: {total} ms total (compile {compile} ms, simulation {sim} ms)"
+        let time = details.lines().last().unwrap();
+        let rest = time.strip_prefix("Time: ").unwrap();
+        let (total, rest) = rest.split_once(" ms total (compile ").unwrap();
+        let (compile, rest) = rest.split_once(" ms, simulation ").unwrap();
+        let (simulation, suffix) = rest.split_once(" ms)").unwrap();
+        assert_eq!(suffix, "", "{time}");
+        let total: u128 = total.parse().unwrap();
+        let compile: u128 = compile.parse().unwrap();
+        let simulation: u128 = simulation.parse().unwrap();
+        assert_eq!(compile, 200, "{time}");
+        // The clock moved between the two reads: the total is at least the
+        // 2 s the fake start is old, and the parts add up exactly.
+        assert!(total >= 2000, "{time}");
+        assert_eq!(simulation + compile, total, "{time}");
     }
 }

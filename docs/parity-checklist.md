@@ -61,9 +61,10 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   time `t current / end`, streamed rows, rows/s throughput and wall elapsed —
   in the status bar and the tasks popover; the task now exists from the Run
   click (the compile phase is observable too, and the elapsed clock covers
-  it), and the completed task's statistics block gains a `Rows` line with a
-  real wall time (it used to be captured after the monitor returned and
-  always read ~0 ms) — extra, recorded.
+  it), and the completed task's statistics block gains a `Rows` line and a
+  wall time split into compile and simulation — the time the simulation took
+  to complete is explicit (the old single total was captured after the
+  monitor returned and always read ~0 ms) — extra, recorded.
 - **Full-error dialog**: failed tasks keep the one-line excerpt but gain a
   "Details…" button opening a scrollable dialog with the complete failure
   text (tool, exit code, the runner's stderr — uncropped in both axes) plus
