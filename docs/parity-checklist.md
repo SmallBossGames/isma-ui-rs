@@ -3,6 +3,8 @@
 References: `isma-ui-javafx` (Kotlin/JavaFX, HEAD 2026-12-05) and
 `isma-ui-avalonia` (.NET/Avalonia, HEAD 2026-11-29). Where the two disagree
 the newer JavaFX wins; deviations are listed under "Scope decisions".
+The JavaFX behavioral/UX spec these statuses track lives in
+[`javafx-reference/`](javafx-reference/README.md) (this directory).
 
 ## Scope decisions
 
@@ -50,12 +52,17 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   processing" panel, Ctrl+Q): not implemented in either app's code — skipped.
 - **GrIn failure is non-fatal** (log only) and **compiler/runner failures
   surface stderr** in both apps — preserved.
-- **Simulation backend selection** (JVM | native): neither reference has a
-  native backend. This port adds a Backend select (settings panel), the
-  `simulation_backend` config key (`ISMA_SIMULATION_BACKEND`), the optional
-  `runner_native` tool key (`ISMA_RUNNER_NATIVE`), `--target native` compiles,
-  per-backend artifact caching and the `--check-config` checks (runner row;
-  each `check = true` backend's compiler `--check` self-report) — extra,
+- **Simulation backends** (declarative): neither reference has more than one
+  backend. This port makes backends fully declarative — the UI core ships no
+  declarations; `[[backend]]` config entries merge by id across the layers
+  (the first declaration is the default), the settings panel lists the
+  registry's backends by label, and `simulation_backend`
+  (`ISMA_SIMULATION_BACKEND`) or the stored preference selects one by id.
+  The bundle's base `isma.toml` declares the `jvm` (`--target jvm`) and
+  `native` (`--target native`, optional `runner_native` tool key
+  `ISMA_RUNNER_NATIVE`, `check = true`) pair. Per-backend artifact caching
+  (switching recompiles) and the `--check-config` health check (each
+  `check = true` backend's compiler `--check` self-report) — extra,
   recorded.
 - **Live run observability**: neither reference shows run progress beyond a
   plain bar. This port renders live stats for the in-flight task — model
@@ -71,7 +78,7 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   text (tool, exit code, the runner's stderr — uncropped in both axes) plus
   the run context (backend, method, range, model path) — extra, recorded.
 
-## Domain layer (`crates/domain`) — done, 49 unit tests
+## Domain layer (`crates/domain`) — done, 51 unit tests
 
 | Feature | Reference | Rust |
 |---|---|---|
@@ -85,7 +92,7 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 | Binary result format (ushort column count + UTF-8 names, big-endian rows, TIME tee + cumulative row count) | `ActiveSimulation` | `external/active.rs` |
 | Compiler CLI adapter (source on stdin, exit 0/1 contract, `--validate`) | `LismaCompilerCli` | `external/compiler.rs` |
 | Runner CLI adapter (exact argument order, `--list-methods`) | `SimulationRunnerCli` | `external/runner.rs` |
-| Facade: per-backend artifact caching, run/monitor/download, cancel, shutdown; backend dispatch (`--target native`, native runner) | `CliSimulationFacade` | `external/facade.rs` |
+| Facade: per-backend artifact caching, run/monitor/download, cancel, shutdown; per-backend dispatch via each spec's `compiler_args` + `runner_tool` | `CliSimulationFacade` | `external/facade.rs` |
 | Backend health check: `--check-config` runs each `check = true` backend's compiler tool with `--check` (the backend self-reports its toolchain health; no UI-side probe) | — (no reference) | `crates/app/src/config.rs` |
 | Progress coalescing (≥100 ms or ≥0.5 % of span, final time always; each update carries the cumulative row count) | `CliSimulationFacade` | `external/facade.rs` |
 | Cancellation: SIGTERM, 2 s grace, SIGKILL | `CliProcess.terminate` | `external/active.rs` |
@@ -96,9 +103,10 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 
 ## App layer (`crates/app`) — status
 
-✅ done · ⚠ partial (gaps listed) · verification: 38 headless view/behavior
-tests (`cargo test -p isma-app`), `cargo clippy --all-targets` clean, plus
-launch smoke checks with screenshots of the text editor and the canvas.
+✅ done · ⚠ partial (gaps listed) · verification: 51 app tests (38 headless
+gpui-kit view/behavior tests + 13 plain, `cargo test -p isma-app`),
+`cargo clippy --all-targets` clean, plus launch smoke checks with screenshots
+of the text editor and the canvas.
 
 | Feature | Reference | Status |
 |---|---|---|

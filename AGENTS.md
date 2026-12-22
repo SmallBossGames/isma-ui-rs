@@ -23,11 +23,13 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
   worker calls `SimulationServerFacade` (compile → run → monitor → download);
   a detached `cx.spawn` polls `try_recv` every `RUN_POLL_INTERVAL` (16 ms) and
   applies events via `dispatch_run_event` → mutates `AppState` → `cx.notify()`.
-  The simulation backend (`jvm` | `native`) comes from the settings panel's
-  Backend select; config/env (`simulation_backend` / `ISMA_SIMULATION_BACKEND`)
-  overrides it at startup. The facade compiles with `--target native` for the
-  native backend and launches `simulation-runner-native`; artifacts are
-  cached per backend (switching recompiles).
+  Backends are declarative: `[[backend]]` config entries merge by id across
+  the layers (the first declaration is the default; the UI ships none — the
+  bundle's base `isma.toml` declares `jvm` + `native`). The settings panel's
+  Backend select lists the registry's backends; the `simulation_backend` key
+  (`ISMA_SIMULATION_BACKEND`) or the stored preference selects one by id.
+  The facade compiles with each spec's `compiler_args` and launches its
+  `runner_tool`; artifacts are cached per backend (switching recompiles).
 - **External tools** (`lisma-compiler-cli`, `simulation-runner-cli`,
   `simulation-runner-native`, GrIn, LSP server) run as `std::process::Command`
   children via `CliLauncher`. No tokio/async anywhere; async UI work is
@@ -49,8 +51,10 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
 - `crates/app/src/` — `main.rs`/`lib.rs` (entry), `shell.rs` (main window +
   all commands), `state.rs`, `actions.rs`, `editor.rs`, `blueprint_canvas.rs`,
   `settings_panel.rs`, `variables_dialog.rs`, `error_dialog.rs`, `config.rs`,
-  `assets/`.
-- `docs/parity-checklist.md` — parity status + deviation log.
+  `test_support.rs`; icons live in `crates/app/assets/icons/`.
+- `docs/` — `README.md` (docs hub: architecture, tool resolution, backends,
+  build, error handling), `parity-checklist.md` (parity status + deviation
+  log), `javafx-reference/` (historical JavaFX behavioral/UX spec).
 
 ## Development Commands
 
@@ -143,6 +147,7 @@ recent stable toolchain.
   (`<tmp>/isma-ui`), spawn/terminate helpers.
 - `crates/domain/src/test_support.rs` — test-only helpers: `temp_dir(tag)`,
   `write_script(tag, name, body)` (executable fake bash CLIs).
+- `crates/app/src/test_support.rs` — shared UI test fixtures.
 - `isma.toml` — committed base (empty values; doubles as schema/example).
   `isma.local.toml` — gitignored machine paths; do not commit.
 - `docs/parity-checklist.md` — deviation log; "## Scope decisions" entries
@@ -156,10 +161,11 @@ recent stable toolchain.
   `runner_native`, `grin`, `lsp`; env `ISMA_COMPILER`, `ISMA_RUNNER`,
   `ISMA_RUNNER_NATIVE`, `ISMA_GRIN`, `ISMA_LSP`). Missing tools degrade
   gracefully: editor keeps local highlighting, Show asks for the GrIn path,
-  a native run without `runner_native` surfaces the config error. The backend
-  key `simulation_backend` (env `ISMA_SIMULATION_BACKEND`) picks `jvm`
-  (default) or `native`; `ISMA_RUSTC` overrides the rustc used by native
-  compiles.
+  a native run without `runner_native` surfaces the config error. The
+  `simulation_backend` key (env `ISMA_SIMULATION_BACKEND`) or the stored
+  preference picks the active backend by id (an unknown id warns and falls
+  back to the first declaration); backends themselves are `[[backend]]`
+  config declarations — the UI core ships none.
 - Preferences at `~/.config/isma-ui-rs/preferences.json` (XDG) drive session
   restore; user config dir is deliberately separate from the Avalonia app's.
 - Git: branch `master`; commit subjects are single-line, capitalized,
@@ -169,7 +175,7 @@ recent stable toolchain.
 
 - All tests are inline `#[cfg(test)] mod tests`; there are no `tests/`
   directories. 51 domain unit tests; 51 app tests (38 `#[gpui_kit::test]`
-  headless + 13 plain). README/parity-checklist counts lag — trust `cargo test`.
+  headless + 13 plain).
 - No test needs real tool binaries: external CLIs are faked with bash scripts
   via `test_support::write_script`; the LSP client uses an in-process
   `FakeTransport`. No xvfb/display needed.
