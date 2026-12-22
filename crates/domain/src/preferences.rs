@@ -7,8 +7,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::external::dtos::SimulationBackend;
-
 /// Window geometry and maximized state (Kotlin `WindowPreferencesModel`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -39,9 +37,11 @@ pub struct Preferences {
     /// with struct-level renames; the round-trip test pins it.
     #[serde(rename = "defaultFilesPreferencesModel")]
     pub default_files_preferences_model: DefaultFilesPreferences,
-    /// The simulation backend chosen in the settings panel; `None` when
-    /// never set (the config layers and the `jvm` default apply).
-    pub simulation_backend: Option<SimulationBackend>,
+    /// The simulation backend chosen in the settings panel: a backend id
+    /// (any registered backend, e.g. `jvm`/`native` or a declared one);
+    /// `None` when never set (the config layers and the `jvm` default
+    /// apply). Plain strings keep old preference files loadable.
+    pub simulation_backend: Option<String>,
 }
 
 impl Preferences {
@@ -100,7 +100,7 @@ mod tests {
             default_files_preferences_model: DefaultFilesPreferences {
                 last_opened_project_path: vec!["/home/u/proj.iscm2".to_string()],
             },
-            simulation_backend: Some(SimulationBackend::Native),
+            simulation_backend: Some("native".to_string()),
         };
         preferences.save(&path).unwrap();
 

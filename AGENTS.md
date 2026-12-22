@@ -41,10 +41,10 @@ and `crates/app` (`isma-app`, UI, binary `isma-ui`).
 - `crates/domain/src/` — core models & I/O: `project.rs`, `models.rs`,
   `exchange.rs` (binary result reader), `blueprint.rs`, `lisma_text.rs`,
   `simulation_parameters.rs`, `preferences.rs`, `test_support.rs`.
-- `crates/domain/src/external/` — `facade.rs` (simulation server facade),
+- `crates/domain/src/external/` — `backends.rs` (declarative
+  `BackendSpec`/`BackendRegistry`), `facade.rs` (simulation server facade),
   `compiler.rs`/`runner.rs`/`active.rs`/`launcher.rs` (CLI adapters),
-  `native_probe.rs` (native-toolchain check: rustc resolution + compiler
-  ABI probe), `lsp.rs`/`lsp_manager.rs`/`lsp_transport.rs`, `dtos.rs`,
+  `lsp.rs`/`lsp_manager.rs`/`lsp_transport.rs`, `dtos.rs`,
   `errors.rs`.
 - `crates/app/src/` — `main.rs`/`lib.rs` (entry), `shell.rs` (main window +
   all commands), `state.rs`, `actions.rs`, `editor.rs`, `blueprint_canvas.rs`,
@@ -61,8 +61,8 @@ cargo test -p isma-domain              # domain unit tests
 cargo test -p isma-app                 # headless UI tests
 cargo clippy --workspace --all-targets # keep at 0 warnings (no CI enforces it)
 cargo fmt --all                        # default style, no rustfmt.toml
-cargo run -- --check-config            # print resolved tool paths + native-backend
-                                      # checks (runner, rustc, ABI probe); exit 1 if any missing
+cargo run -- --check-config            # print resolved tool paths + each `check = true`
+                                      # backend's compiler `--check` health check; exit 1 if any missing
 cargo run                              # launch the app (binary: isma-ui)
 ```
 
@@ -168,8 +168,8 @@ recent stable toolchain.
 ## Testing & QA
 
 - All tests are inline `#[cfg(test)] mod tests`; there are no `tests/`
-  directories. 49 domain unit tests; 48 app tests (38 `#[gpui_kit::test]`
-  headless + 10 plain). README/parity-checklist counts lag — trust `cargo test`.
+  directories. 51 domain unit tests; 51 app tests (38 `#[gpui_kit::test]`
+  headless + 13 plain). README/parity-checklist counts lag — trust `cargo test`.
 - No test needs real tool binaries: external CLIs are faked with bash scripts
   via `test_support::write_script`; the LSP client uses an in-process
   `FakeTransport`. No xvfb/display needed.

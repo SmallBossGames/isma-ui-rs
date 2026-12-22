@@ -54,8 +54,9 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
   native backend. This port adds a Backend select (settings panel), the
   `simulation_backend` config key (`ISMA_SIMULATION_BACKEND`), the optional
   `runner_native` tool key (`ISMA_RUNNER_NATIVE`), `--target native` compiles,
-  per-backend artifact caching and the `--check-config` native checks (runner,
-  rustc, ABI probe) — extra, recorded.
+  per-backend artifact caching and the `--check-config` checks (runner row;
+  each `check = true` backend's compiler `--check` self-report) — extra,
+  recorded.
 - **Live run observability**: neither reference shows run progress beyond a
   plain bar. This port renders live stats for the in-flight task — model
   time `t current / end`, streamed rows, rows/s throughput and wall elapsed —
@@ -85,7 +86,7 @@ the newer JavaFX wins; deviations are listed under "Scope decisions".
 | Compiler CLI adapter (source on stdin, exit 0/1 contract, `--validate`) | `LismaCompilerCli` | `external/compiler.rs` |
 | Runner CLI adapter (exact argument order, `--list-methods`) | `SimulationRunnerCli` | `external/runner.rs` |
 | Facade: per-backend artifact caching, run/monitor/download, cancel, shutdown; backend dispatch (`--target native`, native runner) | `CliSimulationFacade` | `external/facade.rs` |
-| Native toolchain check: rustc resolution (`ISMA_RUSTC`), compiler ABI probe (`isma_abi_version`) | — (no reference) | `external/native_probe.rs` |
+| Backend health check: `--check-config` runs each `check = true` backend's compiler tool with `--check` (the backend self-reports its toolchain health; no UI-side probe) | — (no reference) | `crates/app/src/config.rs` |
 | Progress coalescing (≥100 ms or ≥0.5 % of span, final time always; each update carries the cumulative row count) | `CliSimulationFacade` | `external/facade.rs` |
 | Cancellation: SIGTERM, 2 s grace, SIGKILL | `CliProcess.terminate` | `external/active.rs` |
 | LSP client: initialize/initialized, didOpen/didChange versioning, semantic-token decode, idempotent didClose, shutdown/exit, 10 s timeout | `LspClient` | `external/lsp.rs` |

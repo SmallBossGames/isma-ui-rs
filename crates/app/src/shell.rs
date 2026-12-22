@@ -37,7 +37,8 @@ use gpui_kit::{
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
     external::{
-        dtos::{CompilationError, RunSimulationParams, SimulationBackend},
+        backends::BackendSpec,
+        dtos::{CompilationError, RunSimulationParams},
         facade::SimulationServerFacade,
     },
     lisma_text::LismaTextModel,
@@ -124,26 +125,35 @@ impl ShellView {
     pub fn new(
         methods: Vec<String>,
         local_config: crate::config::LocalConfig,
-        backend: SimulationBackend,
+        backend: Option<BackendSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = cx.new(|_| AppState::new(methods, local_config.clone()));
-        // The native runner is optional: the facade exists with the JVM
-        // tools alone, and a native run then fails with a config error.
-        let facade = local_config
-            .compiler()
-            .and_then(|compiler| {
-                local_config.runner().map(|runner| {
-                    Arc::new(SimulationServerFacade::new(
-                        compiler,
-                        runner,
-                        local_config.runner_native().ok(),
-                    ))
-                })
+        // The facade exists when a backend is declared and its tools
+        // resolve; every backend's tools then resolve lazily through the
+        // config layers, and an unconfigured tool degrades to a config
+        // error at use. No declaration at all means no facade (runs report
+        // the missing backend).
+        let registry = local_config.backends();
+        let facade = registry.default_spec().and_then(|default| {
+            (local_config.tool(&default.compiler_tool).is_ok()
+                && local_config.tool(&default.runner_tool).is_ok())
+            .then(|| {
+                Arc::new(SimulationServerFacade::from_registry(&registry, |key| {
+                    local_config.tool(key).ok()
+                }))
             })
-            .ok();
-        let settings = cx.new(|cx| SettingsPanel::new(state.clone(), backend, window, cx));
+        });
+        let settings = cx.new(|cx| {
+            SettingsPanel::new(
+                state.clone(),
+                backend,
+                registry.specs().to_vec(),
+                window,
+                cx,
+            )
+        });
         // The reference's shutdown hook stops GrIn when the JVM exits
         // (`GrinProcessLauncher.kt` registers a hook calling `stop()`); the
         // subscription is retained so dropping it cannot cancel the hook.
@@ -366,7 +376,11 @@ impl ShellView {
         preferences
             .default_files_preferences_model
             .last_opened_project_path = paths;
-        preferences.simulation_backend = Some(self.settings.read(cx).selected_backend(cx));
+        preferences.simulation_backend = self
+            .settings
+            .read(cx)
+            .selected_backend(cx)
+            .map(|spec| spec.id);
         if let Some(bounds) = self.last_bounds {
             preferences.window_preferences = isma_domain::preferences::WindowPreferences {
                 height: f64::from(bounds.size.height),
@@ -445,7 +459,13 @@ impl ShellView {
         };
         // The backend is a property of this run: the panel's select decides
         // the compile target and the runner tool (switching recompiles).
-        let backend = self.settings.read(cx).selected_backend(cx);
+        let Some(backend) = self.settings.read(cx).selected_backend(cx) else {
+            self.set_status(
+                "No simulation backend declared. Add a [[backend]] entry to the config.".into(),
+                cx,
+            );
+            return;
+        };
         let state = self.state.clone();
         // The task exists from the click: the compile phase is observable
         // in the tasks popover and the status bar like the simulation
@@ -624,7 +644,7 @@ impl ShellView {
                 self.set_status(
                     format!(
                         "GrIn is not configured. Set {} or the grin key of isma.local.toml to enable chart display.",
-                        isma_domain::external::launcher::GRIN_ENV
+                        isma_domain::external::launcher::tool_env_var("grin")
                     ),
                     cx,
                 );
@@ -1000,14 +1020,14 @@ fn run_thread(
     facade: Arc<SimulationServerFacade>,
     model: LismaTextModel,
     parameters: SimulationParameters,
-    backend: SimulationBackend,
+    backend: BackendSpec,
     event_tx: std::sync::mpsc::Sender<RunEvent>,
 ) {
     // The wall clock of the whole task: compile, launch and simulation. The
     // statistics block reports it (it used to be captured after the monitor
     // returned, so it always read ~0 ms).
     let run_started = Instant::now();
-    let compiled = match facade.compile_model(&model.full_text, backend) {
+    let compiled = match facade.compile_model(&model.full_text, &backend) {
         Ok(result) if result.errors.is_empty() => result,
         Ok(result) => {
             let _ = event_tx.send(RunEvent::CompileErrors(
@@ -1029,8 +1049,8 @@ fn run_thread(
     // simulation — the time the simulation itself took to complete.
     let compile_elapsed = run_started.elapsed();
     // The context borrows the model id before `run_params` moves it.
-    let context = run_context(&parameters, backend, &compiled.model_id);
-    let params = run_params(&parameters, backend, compiled.model_id);
+    let context = run_context(&parameters, &backend, &compiled.model_id);
+    let params = run_params(&parameters, &backend, compiled.model_id);
     let simulation_id = match facade.run_simulation(&params) {
         Ok(id) => id,
         Err(error) => {
@@ -1065,7 +1085,7 @@ fn run_thread(
     });
     let details = run_details(
         &parameters,
-        backend,
+        &backend,
         run_started,
         compile_elapsed,
         last_rows,
@@ -1084,7 +1104,7 @@ fn run_thread(
 /// returned and always read ~0 ms.)
 fn run_details(
     parameters: &SimulationParameters,
-    backend: SimulationBackend,
+    backend: &BackendSpec,
     started: Instant,
     compile: Duration,
     rows: u64,
@@ -1107,11 +1127,7 @@ fn run_details(
 
 /// The run context snapshot stored on the task: what ran, on which backend,
 /// over which interval — the full-error dialog shows it above the message.
-fn run_context(
-    parameters: &SimulationParameters,
-    backend: SimulationBackend,
-    model_id: &str,
-) -> String {
+fn run_context(parameters: &SimulationParameters, backend: &BackendSpec, model_id: &str) -> String {
     format!(
         "Backend: {backend}\nMethod: {}\nCauchy: {}..{} step {}\nModel: {model_id}",
         parameters.integration_method_parameters.selected_method,
@@ -1567,7 +1583,7 @@ fn ellipsis(text: &str, max_chars: usize) -> String {
 /// Maps the UI parameters and the compiled model id onto the runner's launch parameters.
 fn run_params(
     parameters: &SimulationParameters,
-    backend: SimulationBackend,
+    backend: &BackendSpec,
     model_id: String,
 ) -> RunSimulationParams {
     RunSimulationParams {
@@ -1581,7 +1597,7 @@ fn run_params(
         accuracy: parameters.integration_method_parameters.accuracy,
         is_accuracy_in_use: parameters.integration_method_parameters.is_accuracy_in_use,
         is_stability_control_in_use: parameters.integration_method_parameters.is_stable_in_use,
-        backend,
+        backend: backend.clone(),
         compiled_model_id: model_id,
         event_detection_gamma: parameters
             .event_detection_parameters
@@ -1754,11 +1770,12 @@ impl Render for ShellView {
         if self.state.read(cx).settings_dirty {
             self.state
                 .update(cx, |state, _| state.settings_dirty = false);
-            // The backend choice lives in the panel: carry it over so a
-            // rebuild does not reset it.
+            // The backend choice lives in the panel: carry it (and the
+            // registered list) over so a rebuild does not reset it.
             let backend = self.settings.read(cx).selected_backend(cx);
+            let backends = self.settings.read(cx).backends().to_vec();
             let state = self.state.clone();
-            self.settings = cx.new(|cx| SettingsPanel::new(state, backend, window, cx));
+            self.settings = cx.new(|cx| SettingsPanel::new(state, backend, backends, window, cx));
         }
         v_flex()
             .size_full()
@@ -1809,7 +1826,7 @@ mod tests {
         run_details,
     };
     use crate::state::{AppState, LiveStats, Task, TaskStatus};
-    use isma_domain::external::dtos::SimulationBackend;
+    use crate::test_support::default_backend;
 
     #[test]
     fn ellipsis_truncates_with_a_character() {
@@ -1829,7 +1846,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -1897,7 +1914,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -1920,7 +1937,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -1987,7 +2004,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -2016,7 +2033,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -2046,7 +2063,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )
@@ -2146,7 +2163,7 @@ mod tests {
         let parameters = AppState::default().parameters;
         let details = run_details(
             &parameters,
-            isma_domain::external::dtos::SimulationBackend::Jvm,
+            &default_backend().expect("the test declaration"),
             Instant::now() - Duration::from_millis(2000),
             Duration::from_millis(200),
             42,

@@ -10,7 +10,7 @@
 //!
 //! The native twin (`simulation-runner-native`) mirrors this CLI exactly —
 //! same flags, same stdout protocol, same exit codes — so the facade can
-//! switch tools per [`SimulationBackend`](crate::external::dtos::SimulationBackend)
+//! switch tools per [`BackendSpec`](crate::external::backends::BackendSpec)
 //! without touching the argument plumbing.
 
 use std::process::Stdio;
@@ -20,19 +20,14 @@ use crate::external::dtos::RunSimulationParams;
 use crate::external::errors::{CliToolError, ToolError};
 use crate::external::launcher::{CliLauncher, capture_pipe};
 
-/// The JVM runner's tool name (the facade passes the native runner's name
-/// for its instance).
-pub const JVM_TOOL_NAME: &str = "simulation-runner-cli";
-/// The native runner's tool name.
-pub const NATIVE_TOOL_NAME: &str = "simulation-runner-native";
-
 pub(crate) struct SimulationRunnerCli {
     launcher: CliLauncher,
-    tool_name: &'static str,
+    /// The tool's display name in error messages (the resolved file's name).
+    tool_name: String,
 }
 
 impl SimulationRunnerCli {
-    pub fn new(launcher: CliLauncher, tool_name: &'static str) -> Self {
+    pub fn new(launcher: CliLauncher, tool_name: String) -> Self {
         Self {
             launcher,
             tool_name,
@@ -41,7 +36,7 @@ impl SimulationRunnerCli {
 
     /// Starts a simulation run and returns a handle to the running process.
     pub fn start(&self, params: &RunSimulationParams) -> Result<ActiveSimulation, ToolError> {
-        ActiveSimulation::start(&self.launcher, self.tool_name, &build_arguments(params))
+        ActiveSimulation::start(&self.launcher, &self.tool_name, &build_arguments(params))
     }
 
     /// Lists the integration methods bundled with the runner.
@@ -66,7 +61,7 @@ impl SimulationRunnerCli {
         let stderr = stderr_handle.join().unwrap_or_default();
         if !status.success() {
             return Err(CliToolError::new(
-                self.tool_name,
+                &self.tool_name,
                 status.code().unwrap_or(-1),
                 stderr.trim(),
             )
@@ -137,7 +132,15 @@ mod tests {
             accuracy: 0.1,
             is_accuracy_in_use: false,
             is_stability_control_in_use: false,
-            backend: crate::external::dtos::SimulationBackend::Jvm,
+            backend: crate::external::backends::BackendSpec {
+                id: "jvm".to_string(),
+                display_name: "JVM".to_string(),
+                compiler_tool: "compiler".to_string(),
+                compiler_args: vec!["--target".to_string(), "jvm".to_string()],
+                artifact_extension: "class".to_string(),
+                runner_tool: "runner".to_string(),
+                check: false,
+            },
             compiled_model_id: "/tmp/isma-model.class".to_string(),
             event_detection_gamma: None,
             event_detection_low_border: None,

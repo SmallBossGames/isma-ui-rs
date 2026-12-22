@@ -226,9 +226,9 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::TestAppContext;
-    use isma_domain::external::dtos::SimulationBackend;
 
     use super::*;
+    use crate::test_support::default_backend;
 
     #[test]
     fn selection_tracks_toggles_and_bulk_operations() {
@@ -260,7 +260,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )

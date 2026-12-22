@@ -96,7 +96,7 @@ mod tests {
 
     use super::open;
     use crate::shell::ShellView;
-    use isma_domain::external::dtos::SimulationBackend;
+    use crate::test_support::default_backend;
 
     /// The dialog opens over any window and registers as the active dialog:
     /// the headless smoke proves the wiring (title, context, message lines
@@ -113,7 +113,7 @@ mod tests {
             ShellView::new(
                 Vec::new(),
                 Default::default(),
-                SimulationBackend::Jvm,
+                default_backend(),
                 window,
                 cx,
             )

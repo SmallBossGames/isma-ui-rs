@@ -9,6 +9,8 @@ mod error_dialog;
 mod settings_panel;
 mod shell;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod variables_dialog;
 
 use std::{borrow::Cow, time::Duration};
@@ -57,13 +59,27 @@ pub fn run() {
                 .iter()
                 .map(std::path::PathBuf::from)
                 .collect();
-            // The effective simulation backend: an explicit config/env value
+            // The effective simulation backend: an explicit config/env id
             // wins (the "env always wins" contract), else the settings
-            // panel's stored choice, else the `jvm` default.
-            let backend = local
+            // panel's stored choice, else the first declaration. An id no
+            // declaration carries warns and falls back; no declarations at
+            // all yields `None` (runs report the missing backend).
+            let registry = local.backends();
+            let configured = local
                 .simulation_backend()
-                .or(preferences.simulation_backend)
-                .unwrap_or_default();
+                .or_else(|| preferences.simulation_backend.clone());
+            let backend = match configured {
+                Some(id) => match registry.get(&id) {
+                    Some(spec) => Some(spec.clone()),
+                    None => {
+                        eprintln!(
+                            "ignoring unknown simulation_backend '{id}'; using the first declaration"
+                        );
+                        registry.default_spec().cloned()
+                    }
+                },
+                None => registry.default_spec().cloned(),
+            };
             // Files passed on the command line open on top of the session
             // restore, like an editor invoked with paths. `CliArgs::parse`
             // owns the flag-vs-file rule: a `--`-prefixed argument is a flag.
@@ -160,18 +176,13 @@ fn window_options(cx: &App, preferences: &Preferences) -> WindowOptions {
     }
 }
 
-/// The integration methods bundled with the runner; empty when the tools are
-/// not configured, in which case commands surface the missing configuration.
-/// The JVM runner lists them — the native twin's method set is identical by
-/// contract, and the JVM runner is the required tool.
+/// The integration methods bundled with the default backend's runner; empty
+/// when its tools are not configured, in which case commands surface the
+/// missing configuration. All registered runners share the method set by
+/// contract.
 fn load_methods(local: &config::LocalConfig) -> Vec<String> {
-    let Ok(compiler) = local.compiler() else {
-        return Vec::new();
-    };
-    let Ok(runner) = local.runner() else {
-        return Vec::new();
-    };
-    SimulationServerFacade::new(compiler, runner, None)
+    let registry = local.backends();
+    SimulationServerFacade::from_registry(&registry, |key| local.tool(key).ok())
         .get_simulation_methods()
         .unwrap_or_default()
 }

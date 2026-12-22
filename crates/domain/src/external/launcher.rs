@@ -83,16 +83,12 @@ where
     })
 }
 
-/// Environment variable for each config key: `ISMA_` plus the key uppercased
-/// (`compiler` -> `ISMA_COMPILER`, `runner_native` -> `ISMA_RUNNER_NATIVE`).
-/// The variable always wins over the file.
-pub const COMPILER_ENV: &str = "ISMA_COMPILER";
-pub const RUNNER_ENV: &str = "ISMA_RUNNER";
-/// The native twin of [`RUNNER_ENV`]: the `simulation-runner-native` binary
-/// backing the `native` simulation backend (the bundle launcher exports it).
-pub const RUNNER_NATIVE_ENV: &str = "ISMA_RUNNER_NATIVE";
-pub const GRIN_ENV: &str = "ISMA_GRIN";
-pub const LSP_ENV: &str = "ISMA_LSP";
+/// The environment variable for any tool key: `ISMA_` plus the key
+/// uppercased (`compiler` -> `ISMA_COMPILER`, `runner_wasm` ->
+/// `ISMA_RUNNER_WASM`). The variable always wins over the file layers.
+pub fn tool_env_var(key: &str) -> String {
+    format!("ISMA_{}", key.to_ascii_uppercase())
+}
 
 /// A configured external CLI tool: a resolved path.
 #[derive(Debug, Clone)]
@@ -100,20 +96,24 @@ pub struct CliLauncher {
     path: PathBuf,
 }
 
-/// The tool path could not be resolved from the environment.
+/// A tool path (or a whole configuration aspect) could not be resolved.
 #[derive(Debug)]
 pub struct ToolConfigError {
     tool_name: String,
     env_var: String,
+    message: Option<String>,
 }
 
 impl fmt::Display for ToolConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Cannot resolve {} path. Set {} or the {} config key.",
-            self.tool_name, self.env_var, self.tool_name
-        )
+        match &self.message {
+            Some(message) => f.write_str(message),
+            None => write!(
+                f,
+                "Cannot resolve {} path. Set {} or the {} config key.",
+                self.tool_name, self.env_var, self.tool_name
+            ),
+        }
     }
 }
 
@@ -123,6 +123,17 @@ impl ToolConfigError {
         Self {
             tool_name: tool_name.to_string(),
             env_var: env_var.to_string(),
+            message: None,
+        }
+    }
+
+    /// For configuration problems that are not a single missing tool path
+    /// (e.g. no backend declared at all): the message as-is.
+    pub fn custom(message: impl Into<String>) -> Self {
+        Self {
+            tool_name: String::new(),
+            env_var: String::new(),
+            message: Some(message.into()),
         }
     }
 }
@@ -139,6 +150,15 @@ impl CliLauncher {
         &self.path
     }
 
+    /// A human-readable tool name for error messages: the resolved file's
+    /// name (`simulation-runner-native`), else the path as given.
+    pub fn display_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+
     /// A command for this tool with the given arguments; stdio is the
     /// caller's choice.
     pub fn command(&self, args: &[String]) -> Command {
@@ -149,9 +169,8 @@ impl CliLauncher {
 }
 
 /// The shared work directory for tool artifacts: `<tmp>/isma-ui` (Kotlin
-/// `CliWorkDir.root`). Compiled model artifacts (`.class` for the JVM
-/// backend, a platform shared library for the native one) and simulation
-/// results live here.
+/// `CliWorkDir.root`). Compiled model artifacts (each backend's artifact
+/// extension) and simulation results live here.
 pub fn work_dir() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("isma-ui");
     std::fs::create_dir_all(&dir)?;

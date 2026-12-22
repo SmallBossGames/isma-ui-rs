@@ -8,16 +8,15 @@
 //! source, so every key also has an environment variable — `ISMA_` plus the
 //! key uppercased (`compiler` -> `ISMA_COMPILER`).
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use config::{Config, Environment, File};
 use isma_domain::external::{
-    dtos::SimulationBackend,
-    launcher::{
-        COMPILER_ENV, CliLauncher, GRIN_ENV, LSP_ENV, RUNNER_ENV, RUNNER_NATIVE_ENV,
-        ToolConfigError,
-    },
-    native_probe,
+    backends::{BackendRegistry, BackendSpec},
+    launcher::{CliLauncher, ToolConfigError, spawn_with_retry, tool_env_var},
 };
 use serde::Deserialize;
 
@@ -26,12 +25,13 @@ use serde::Deserialize;
 struct Settings {
     pub compiler: Option<String>,
     pub runner: Option<String>,
-    /// The native simulation runner (the `native` backend's twin of
-    /// `runner`); optional — only the native backend needs it.
+    /// The native simulation runner; optional — only backends whose
+    /// declaration names it need it.
     pub runner_native: Option<String>,
     pub grin: Option<String>,
     pub lsp: Option<String>,
-    /// `jvm` (default) or `native`; parsed leniently in `simulation_backend`.
+    /// The selected backend id (any registered backend); the caller matches
+    /// it against the registry.
     pub simulation_backend: Option<String>,
 }
 
@@ -65,16 +65,11 @@ impl Tool {
         }
     }
 
-    /// The environment variable carrying the tool's path; exhaustive, so
-    /// every tool has exactly one env var and none falls through silently.
-    fn env_var(self) -> &'static str {
-        match self {
-            Self::Compiler => COMPILER_ENV,
-            Self::Runner => RUNNER_ENV,
-            Self::RunnerNative => RUNNER_NATIVE_ENV,
-            Self::Grin => GRIN_ENV,
-            Self::Lsp => LSP_ENV,
-        }
+    /// The environment variable carrying the tool's path: `ISMA_` plus the
+    /// key uppercased — the same rule every tool key follows, declared
+    /// backends' tools included.
+    fn env_var(self) -> String {
+        tool_env_var(self.name())
     }
 
     /// The tool's configured value; blank handling stays in `resolve`.
@@ -133,10 +128,23 @@ impl CliArgs {
     }
 }
 
+/// The `[[backend]]` declarations of one config layer.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct BackendLayer {
+    #[serde(default)]
+    backend: Vec<BackendSpec>,
+}
+
 /// Resolved configuration.
 #[derive(Debug, Clone, Default)]
 pub struct LocalConfig {
     settings: Settings,
+    /// The source chain `load` merged, for resolving arbitrary tool keys —
+    /// a declared backend names its own tools (`compiler_mylang` →
+    /// `ISMA_COMPILER_MYLING`).
+    files: Vec<PathBuf>,
+    /// The `[[backend]]` declarations of every layer, in layer order.
+    declared: Vec<BackendSpec>,
 }
 
 impl LocalConfig {
@@ -146,9 +154,10 @@ impl LocalConfig {
         if let Some(path) = explicit.filter(|path| !path.exists()) {
             eprintln!("config file not found: {}", path.display());
         }
+        let files = config_files(explicit);
         let mut builder = Config::builder();
-        for file in config_files(explicit) {
-            builder = builder.add_source(File::from(file).required(false));
+        for file in &files {
+            builder = builder.add_source(File::from(file.clone()).required(false));
         }
         let config = builder
             .add_source(Environment::with_prefix("ISMA"))
@@ -158,21 +167,12 @@ impl LocalConfig {
         let settings = config
             .and_then(|config| config.try_deserialize().ok())
             .unwrap_or_default();
-        Self { settings }
-    }
-
-    pub fn compiler(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve(Tool::Compiler, self.settings.compiler.as_deref())
-    }
-
-    pub fn runner(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve(Tool::Runner, self.settings.runner.as_deref())
-    }
-
-    /// The native simulation runner; optional — the caller degrades the
-    /// `native` backend when it does not resolve.
-    pub fn runner_native(&self) -> Result<CliLauncher, ToolConfigError> {
-        resolve(Tool::RunnerNative, self.settings.runner_native.as_deref())
+        let declared = declarations(&files);
+        Self {
+            settings,
+            files,
+            declared,
+        }
     }
 
     pub fn grin(&self) -> Result<CliLauncher, ToolConfigError> {
@@ -183,27 +183,46 @@ impl LocalConfig {
         resolve(Tool::Lsp, self.settings.lsp.as_deref())
     }
 
-    /// The configured simulation backend. Unset (or blank) yields `None` so
-    /// the caller can fall through to the stored preference and the `jvm`
-    /// default; an explicit invalid value warns and degrades to `jvm` —
-    /// config problems never panic.
-    pub fn simulation_backend(&self) -> Option<SimulationBackend> {
-        let value = self
-            .settings
+    /// Resolves any tool key through the config layers and the `ISMA_` env
+    /// (always winning): a declared backend names its own tools
+    /// (`compiler_mylang` → `ISMA_COMPILER_MYLING`). Blank counts as unset.
+    pub fn tool(&self, key: &str) -> Result<CliLauncher, ToolConfigError> {
+        let mut builder = Config::builder();
+        for file in &self.files {
+            builder = builder.add_source(File::from(file.clone()).required(false));
+        }
+        let configured = builder
+            .add_source(Environment::with_prefix("ISMA"))
+            .build()
+            .ok()
+            .and_then(|config| config.get_string(key).ok());
+        let value = configured
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        value
+            .map(|value| CliLauncher::with_path(value.to_owned()))
+            .ok_or_else(|| ToolConfigError::new(key, &tool_env_var(key)))
+    }
+
+    /// The backend registry: the config declarations merged in layer order
+    /// (an entry replaces by id or appends). The app ships none of its own.
+    pub fn backends(&self) -> BackendRegistry {
+        BackendRegistry::new().with_declared(self.declared.clone())
+    }
+
+    /// The configured simulation backend id (lowercased). Unset (or blank)
+    /// yields `None` so the caller can fall through to the stored preference
+    /// and the default backend; matching the id against the registry — and
+    /// warning on an unknown id — is the caller's job, so config problems
+    /// never panic.
+    pub fn simulation_backend(&self) -> Option<String> {
+        self.settings
             .simulation_backend
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())?;
-        match value.to_ascii_lowercase().as_str() {
-            "jvm" => Some(SimulationBackend::Jvm),
-            "native" => Some(SimulationBackend::Native),
-            other => {
-                eprintln!(
-                    "ignoring invalid simulation_backend value '{other}' (expected: jvm, native); using jvm"
-                );
-                Some(SimulationBackend::Jvm)
-            }
-        }
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase())
     }
 
     /// `(tool, path, exists)` rows for `--check-config`.
@@ -215,6 +234,26 @@ impl LocalConfig {
             (tool, path, exists)
         })
     }
+}
+
+/// Collects the `[[backend]]` declarations of every layer in order. The
+/// config crate replaces whole arrays across sources, so merging per layer
+/// keeps the declared promise: a later layer replaces an id or appends, and
+/// declaring one backend in a local file does not drop the base layer's
+/// others.
+fn declarations(files: &[PathBuf]) -> Vec<BackendSpec> {
+    let mut declared = Vec::new();
+    for file in files {
+        let layer = Config::builder()
+            .add_source(File::from(file.clone()).required(false))
+            .build()
+            .ok()
+            .and_then(|config| config.try_deserialize::<BackendLayer>().ok());
+        if let Some(layer) = layer {
+            declared.extend(layer.backend);
+        }
+    }
+    declared
 }
 
 /// The user config directory: `$XDG_CONFIG_HOME/isma-ui-rs`, else
@@ -256,14 +295,16 @@ fn resolve(tool: Tool, value: Option<&str>) -> Result<CliLauncher, ToolConfigErr
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| CliLauncher::with_path(value.to_owned()))
-        .ok_or_else(|| ToolConfigError::new(tool.name(), tool.env_var()))
+        .ok_or_else(|| ToolConfigError::new(tool.name(), &tool.env_var()))
 }
 
 /// Prints the resolution report; returns the process exit code: 0 when
 /// every required tool resolves to an existing path, 1 otherwise. The
-/// native runner is optional (only the `native` backend needs it) but fails
-/// the report when configured and missing; rustc and the ABI probe validate
-/// the native compilation path whenever they can run.
+/// native runner is optional (only backends whose declaration names it need
+/// it) but fails the report when configured and missing; at least one
+/// backend declaration is required (the app ships none); backends declaring
+/// `check = true` run their compiler's `--check` health check, which
+/// self-reports the toolchain's health.
 pub fn print_report(config: &LocalConfig) -> i32 {
     let report = config.report();
     let mut missing = false;
@@ -290,46 +331,80 @@ pub fn print_report(config: &LocalConfig) -> i32 {
         }
     }
 
-    // rustc: `ISMA_RUSTC` wins, else `rustc` on PATH — the compiler's own
-    // resolution. A configured rustc must exist; an absent one only
-    // disables the native backend (the default backend needs no toolchain).
-    let rustc = native_probe::resolve_rustc();
-    let rustc_ok = match &rustc {
-        Some(path) if path.exists() => {
-            println!("rustc: {}", path.display());
-            true
+    // Declared backends' tools: every tool key a spec names that the fixed
+    // rows above do not cover. Configured-but-missing fails like any tool;
+    // unset is informational (a backend is only needed when selected).
+    let core = ["compiler", "runner", "runner_native", "grin", "lsp"];
+    for spec in config.backends().specs() {
+        for key in [&spec.compiler_tool, &spec.runner_tool] {
+            if core.contains(&key.as_str()) {
+                continue;
+            }
+            let value = match config.tool(key) {
+                Ok(launcher) => launcher.path().to_string_lossy().into_owned(),
+                Err(_) => String::new(),
+            };
+            if value.trim().is_empty() {
+                println!(
+                    "{key}: not set (optional — only the backends that declare it need it; set the {key} key or {ENV})",
+                    ENV = tool_env_var(key)
+                );
+            } else if Path::new(&value).exists() {
+                println!("{key}: {}", Path::new(&value).display());
+            } else {
+                println!("{key}: {} NOT FOUND", Path::new(&value).display());
+                missing = true;
+            }
         }
-        Some(path) => {
-            println!("rustc: {} NOT FOUND", path.display());
-            missing = true;
-            false
-        }
-        None => {
-            println!(
-                "rustc: not found (needed only by the native backend; set {ENV} or install the Rust toolchain)",
-                ENV = native_probe::RUSTC_ENV
-            );
-            false
-        }
-    };
+    }
 
-    // The ABI probe catches a compiler predating `--target` (it silently
-    // emits `.class`); it needs a resolvable compiler and rustc — either
-    // gap is already explained by the lines above.
-    let compiler_resolved = report
-        .iter()
-        .find(|(tool, _, _)| *tool == Tool::Compiler)
-        .is_some_and(|(_, path, exists)| *exists && !path.to_string_lossy().is_empty());
-    if compiler_resolved && rustc_ok {
-        let compiler_path = report
-            .iter()
-            .find(|(tool, _, _)| *tool == Tool::Compiler)
-            .map(|(_, path, _)| path.clone())
-            .expect("compiler row present");
-        match native_probe::probe_native_path(&CliLauncher::with_path(compiler_path)) {
-            Ok(()) => println!("native ABI probe: OK (artifact exports isma_abi_version = 1)"),
-            Err(reason) => {
-                println!("native ABI probe: FAILED ({reason})");
+    // At least one backend declaration is required: the app ships none, so
+    // without declarations nothing can compile or run.
+    if config.backends().specs().is_empty() {
+        println!(
+            "backends: none declared — add a [[backend]] entry to the config (the bundle ships one)"
+        );
+        missing = true;
+    }
+
+    // Backends opt in to the health check with `check = true`: the check
+    // runs the backend's compiler tool with `--check` prepended to its
+    // compiler args — the compiler compiles its own embedded probe model
+    // and self-reports the toolchain's health, so the UI holds no
+    // backend-specific check knowledge. An unresolvable compiler is
+    // already reported by the tool rows above.
+    for spec in config.backends().specs() {
+        if !spec.check {
+            continue;
+        }
+        let launcher = match config.tool(&spec.compiler_tool) {
+            Ok(launcher) if launcher.path().exists() => launcher,
+            _ => continue,
+        };
+        let mut args = vec!["--check".to_string()];
+        args.extend(spec.compiler_args.iter().cloned());
+        let mut command = launcher.command(&args);
+        // The tool's verdict travels on stdout; stderr stays inherited so a
+        // chatty tool cannot fill a pipe no one reads.
+        command.stdout(Stdio::piped());
+        let output = spawn_with_retry(&mut command).and_then(|child| child.wait_with_output());
+        match output {
+            Ok(output) if output.status.success() => {
+                println!("backend '{}': healthy", spec.id);
+            }
+            Ok(output) => {
+                let reason = String::from_utf8_lossy(&output.stdout);
+                let reason = reason.trim();
+                let reason = if reason.is_empty() {
+                    format!("exit code {}", output.status.code().unwrap_or(-1))
+                } else {
+                    reason.to_string()
+                };
+                println!("backend '{}': UNHEALTHY: {reason}", spec.id);
+                missing = true;
+            }
+            Err(error) => {
+                println!("backend '{}': UNHEALTHY: {error}", spec.id);
                 missing = true;
             }
         }
@@ -357,16 +432,17 @@ mod tests {
             config.settings.compiler.as_deref(),
             Some("/opt/bin/lisma-compiler-cli")
         );
-        assert!(config.grin().is_err(), "blank counts as unset");
-        assert!(config.runner_native().is_ok_and(
-            |launcher| launcher.path() == Path::new("/opt/bin/simulation-runner-native")
-        ));
+        assert!(config.tool("grin").is_err(), "blank counts as unset");
+        assert_eq!(
+            config.tool("runner_native").unwrap().path(),
+            Path::new("/opt/bin/simulation-runner-native")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The backend key parses `jvm`/`native` (case-insensitive); unset and
-    /// blank fall through to `None`; an invalid value warns and degrades to
-    /// the `jvm` default.
+    /// The backend key yields a lowercased id; unset and blank fall through
+    /// to `None`; an unknown id stays as-is for the caller to match against
+    /// the registry.
     #[test]
     fn simulation_backend_parses_leniently() {
         let dir = std::env::temp_dir().join(format!("isma-config-backend-{}", std::process::id()));
@@ -381,15 +457,15 @@ mod tests {
             backend
         };
 
-        assert_eq!(parse("native"), Some(SimulationBackend::Native));
-        assert_eq!(parse("jvm"), Some(SimulationBackend::Jvm));
-        assert_eq!(parse("NATIVE"), Some(SimulationBackend::Native));
-        assert_eq!(parse("native "), Some(SimulationBackend::Native));
+        assert_eq!(parse("native"), Some("native".to_string()));
+        assert_eq!(parse("jvm"), Some("jvm".to_string()));
+        assert_eq!(parse("NATIVE"), Some("native".to_string()));
+        assert_eq!(parse("native "), Some("native".to_string()));
         assert_eq!(parse(""), None, "blank counts as unset");
         assert_eq!(
             parse("quantum"),
-            Some(SimulationBackend::Jvm),
-            "invalid degrades to the default"
+            Some("quantum".to_string()),
+            "an unknown id stays as-is; the caller matches it against the registry"
         );
 
         // No key at all: unset.
@@ -397,6 +473,87 @@ mod tests {
         std::fs::write(&path, "compiler = \"x\"\n").unwrap();
         let config = LocalConfig::load(Some(&path));
         assert_eq!(config.simulation_backend(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `[[backend]]` declarations append (or replace by id) and their tool
+    /// keys resolve like any other tool key.
+    #[test]
+    fn declared_backends_and_their_tools() {
+        let dir = std::env::temp_dir().join(format!("isma-config-declared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("isma.toml");
+        std::fs::write(
+            &path,
+            "compiler = \"/bin/true\"\n\
+             compiler_mylang = \"/bin/mylang-compiler\"\n\
+             runner_mylang = \"/bin/mylang-runner\"\n\
+             \n\
+             [[backend]]\n\
+             id = \"mylang\"\n\
+             display_name = \"MyLang\"\n\
+             compiler_tool = \"compiler_mylang\"\n\
+             compiler_args = [\"--target\", \"mylang\"]\n\
+             artifact_extension = \"mylang\"\n\
+             runner_tool = \"runner_mylang\"\n\
+             check = true\n",
+        )
+        .unwrap();
+        let config = LocalConfig::load(Some(&path));
+        let registry = config.backends();
+        assert_eq!(
+            registry.specs().len(),
+            1,
+            "the declaration alone — the app ships none"
+        );
+        let mylang = registry.get("mylang").expect("declared backend");
+        assert_eq!(mylang.label(), "MyLang");
+        assert_eq!(mylang.compiler_args, ["--target", "mylang"]);
+        assert!(mylang.check, "the declaration opts in to the check");
+        assert_eq!(
+            config.tool("compiler_mylang").unwrap().path(),
+            Path::new("/bin/mylang-compiler")
+        );
+        assert!(config.tool("compiler_missing_key").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Declarations merge across layers in order: a later layer replaces an
+    /// id or appends, and a local file declaring one backend does not drop
+    /// the base layer's others (the config crate would replace whole
+    /// arrays).
+    #[test]
+    fn declarations_merge_across_layers() {
+        let dir = std::env::temp_dir().join(format!("isma-config-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.toml");
+        std::fs::write(
+            &base,
+            "[[backend]]\nid = \"jvm\"\nartifact_extension = \"class\"\nrunner_tool = \"runner\"\n\n\
+             [[backend]]\nid = \"native\"\nartifact_extension = \"so\"\nrunner_tool = \"runner_native\"\n",
+        )
+        .unwrap();
+        let local = dir.join("local.toml");
+        std::fs::write(
+            &local,
+            "[[backend]]\nid = \"native\"\nartifact_extension = \"so\"\nrunner_tool = \"runner_custom\"\n\n\
+             [[backend]]\nid = \"mylang\"\nartifact_extension = \"mylang\"\nrunner_tool = \"runner_mylang\"\n",
+        )
+        .unwrap();
+        // Raw per-layer concatenation: the base layer's two plus the local
+        // layer's two.
+        let declared = declarations(&[base.clone(), local.clone()]);
+        assert_eq!(declared.len(), 4);
+        // The registry merge replaces `native` by id and appends `mylang`.
+        let registry = BackendRegistry::new().with_declared(declared);
+        assert_eq!(registry.specs().len(), 3);
+        assert_eq!(registry.get("jvm").unwrap().id, "jvm");
+        assert_eq!(registry.get("native").unwrap().runner_tool, "runner_custom");
+        assert_eq!(registry.get("mylang").unwrap().id, "mylang");
+        assert_eq!(
+            registry.default_spec().map(|spec| spec.id.as_str()),
+            Some("jvm")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -416,6 +573,6 @@ mod tests {
     #[test]
     fn missing_explicit_file_warns_and_does_not_hijack() {
         let config = LocalConfig::load(Some(Path::new("/nonexistent/isma.toml")));
-        assert!(config.compiler().is_err());
+        assert!(config.tool("compiler").is_err());
     }
 }

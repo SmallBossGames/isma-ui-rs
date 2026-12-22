@@ -3875,7 +3875,6 @@ dependencies = [
 name = "isma-domain"
 version = "0.1.0"
 dependencies = [
- "libloading",
  "serde",
  "serde_json",
 ]
