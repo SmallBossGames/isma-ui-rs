@@ -22,8 +22,9 @@ use gpui_kit::{
 
 use crate::shell::ShellView;
 
-/// Header strip height; matches the menu bar's rhythm.
-const HEADER_HEIGHT: Pixels = px(30.0);
+/// Header strip height; the default filter input is 32px tall, so the strip
+/// leaves vertical margin around it instead of clipping it flush to the edges.
+const HEADER_HEIGHT: Pixels = px(40.0);
 /// List height while the panel is open; the rows scroll inside it.
 const LIST_HEIGHT: Pixels = px(160.0);
 /// Filter field width.
@@ -134,7 +135,9 @@ pub fn render(
             )
         })
         .child(div().flex_1())
-        .child(Input::new(&filter).w(FILTER_WIDTH));
+        // White-on-white reads as floating text; a muted fill supplies the
+        // background contrast that defines the input as a field.
+        .child(Input::new(&filter).w(FILTER_WIDTH).bg(colors.muted));
 
     let body = if stale {
         empty_state(

@@ -10,7 +10,7 @@ use gpui_kit::component::{
     ActiveTheme, Theme,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, InputState},
+    input::{Editor, Input, InputState},
     label::Label,
     scroll::ScrollableElement,
     v_flex,
@@ -18,7 +18,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     Context, Entity, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, Size, Subscription, TestSupportExt, WeakEntity,
-    assets::IconName, base::ElementExt, div, prelude::*, px, size,
+    assets::IconName, base::ElementExt, base::input::EditorState, div, prelude::*, px, relative,
+    size,
 };
 use isma_domain::blueprint::{
     BlueprintLoopTransaction, BlueprintModel, BlueprintState, BlueprintTransaction,
@@ -27,7 +28,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::editor::TextView;
+use crate::highlighter::lisma_highlighter_factory;
 
 /// Canvas interaction mode, mirroring the reference `EditorMode`: idle, the
 /// two-click transition builder, and the two removal modes.
@@ -120,7 +121,7 @@ enum EditorTarget {
 struct CanvasEditorTab {
     key: String,
     title: String,
-    editor: Entity<TextView>,
+    editor: Entity<EditorState>,
 }
 
 pub struct BlueprintCanvasView {
@@ -401,12 +402,17 @@ impl BlueprintCanvasView {
 
     /// Opens (or focuses) an inner editor tab bound to `text`, mirroring the
     /// reference's `openEditorTab`; `active_tab == 0` is the diagram itself.
+    /// The editor is built from the caller's window: it subscribes to that
+    /// window for focus and activation, and a nested window update is
+    /// rejected while an event dispatches, so the window must come from the
+    /// event handler rather than a handle lookup.
     fn open_editor_tab(
         &mut self,
         key: String,
         title: String,
         text: String,
         target: EditorTarget,
+        window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(index) = self.editor_tabs.iter().position(|tab| tab.key == key) {
@@ -414,7 +420,15 @@ impl BlueprintCanvasView {
             cx.notify();
             return;
         }
-        let editor = cx.new(|cx| TextView::new(&text, cx));
+        // The canvas editors have no LSP session: local tokenizer only,
+        // like before the migration.
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx);
+            state.set_highlighter_factory(lisma_highlighter_factory(None, None), cx);
+            state.set_highlighter("lisma", cx);
+            state.set_value(text, window, cx);
+            state
+        });
         self.observe_editor(&editor, target, cx);
         self.editor_tabs
             .push(CanvasEditorTab { key, title, editor });
@@ -424,7 +438,12 @@ impl BlueprintCanvasView {
 
     /// Double click on a state: focus or open its body editor tab, mirroring
     /// `IsmaBlueprintViewModel.handleStateDoubleClick` -> `openStateEditorTab`.
-    fn open_state_editor_tab(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn open_state_editor_tab(
+        &mut self,
+        name: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(text) = self
             .states()
             .find(|state| state.name == name)
@@ -437,12 +456,18 @@ impl BlueprintCanvasView {
             name.to_string(),
             text,
             EditorTarget::State(name.to_string()),
+            window,
             cx,
         );
     }
 
     /// Double click on a loop arrowhead: the "<state> (loop)" editor tab.
-    fn open_loop_editor_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open_loop_editor_tab(
+        &mut self,
+        index: usize,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(loop_tx) = self.model.loop_transactions.get(index) else {
             return;
         };
@@ -452,6 +477,7 @@ impl BlueprintCanvasView {
             title,
             loop_tx.text.clone(),
             EditorTarget::Loop(index),
+            window,
             cx,
         );
     }
@@ -469,13 +495,13 @@ impl BlueprintCanvasView {
     /// bidirectional text binding.
     fn observe_editor(
         &mut self,
-        editor: &Entity<TextView>,
+        editor: &Entity<EditorState>,
         target: EditorTarget,
         cx: &mut Context<Self>,
     ) {
         let editor_for_obs = editor.clone();
         let subscription = cx.observe(editor, move |view, _event, cx| {
-            let text = editor_for_obs.read_with(cx, |editor, _| editor.text());
+            let text = editor_for_obs.read_with(cx, |editor, _| editor.text().to_string());
             let changed = match &target {
                 EditorTarget::State(name) => view
                     .model
@@ -855,7 +881,7 @@ impl BlueprintCanvasView {
                     && let Some(index) = self.loop_hit(point)
                 {
                     self.pending_single = None;
-                    self.open_loop_editor_tab(index, cx);
+                    self.open_loop_editor_tab(index, window, cx);
                     return;
                 }
                 if !self.point_in_state(point) {
@@ -916,7 +942,7 @@ impl BlueprintCanvasView {
         {
             if event.click_count >= 2 {
                 self.pending_single = None;
-                self.open_state_editor_tab(&name, cx);
+                self.open_state_editor_tab(&name, window, cx);
             } else {
                 self.arm_single_click(name, window, cx);
             }
@@ -1241,7 +1267,9 @@ impl BlueprintCanvasView {
             Some(tab) => div()
                 .flex_1()
                 .min_h_0()
-                .child(tab.editor.clone())
+                // Full-frame height: the engine input otherwise sizes a
+                // multi-line editor to its content.
+                .child(Editor::new(&tab.editor).h(relative(1.0)))
                 .into_any_element(),
             None => self.render_diagram_canvas(theme),
         }
@@ -1460,9 +1488,11 @@ impl Render for BlueprintCanvasView {
             }
         }
         let theme = cx.theme();
+        // Fill the main-area wrapper explicitly: `flex_1` only grows along the
+        // wrapper's main axis, so the canvas would otherwise collapse to content
+        // height and the inner editor would have no definite height to fill.
         v_flex()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .child(self.render_toolbar(theme))
             .child(self.render_tab_strip(theme))
             .child(self.render_content(theme))
@@ -1517,6 +1547,142 @@ mod tests {
         init(cx);
         cx.add_window_view(|_window, cx| BlueprintCanvasView::new(model, cx))
             .0
+    }
+
+    /// Minimal host reproducing the app's editor container: a fixed sibling
+    /// above a `flex_1` wrapper that holds the engine editor. Guards the
+    /// full-frame height the editor needs, since the engine input otherwise
+    /// shrinks a multi-line editor to its content.
+    struct EditorStretchHarness {
+        editor: Entity<EditorState>,
+    }
+
+    impl Render for EditorStretchHarness {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex().size_full().child(div().h(px(100.0))).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(&self.editor).h(relative(1.0))),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn editor_stretches_to_fill_its_container(cx: &mut TestAppContext) {
+        init(cx);
+        let window_height = 600.0;
+        let handle = cx.open_window(size(px(800.0), px(window_height)), |window, cx| {
+            let editor = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_value("let x = 1;\nlet y = 2;", window, cx);
+                state
+            });
+            EditorStretchHarness { editor }
+        });
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let editor_height = window.find("input-state").bounds().size.height.as_f32();
+            // The wrapper takes the window height minus the 100px sibling
+            // (~500px) and the editor fills it. A content-sized editor would
+            // be a few dozen pixels, so this separates "fills" from "shrunk".
+            assert!(
+                editor_height > window_height - 150.0,
+                "editor stretched to {editor_height}px; expected it to fill ~{}px",
+                window_height - 100.0
+            );
+        });
+    }
+
+    /// Minimal host reproducing the shell's main-area wrapper: the canvas is
+    /// nested in the same `div().flex_1()` wrapper `render_main_area` uses,
+    /// under a definite-height column. A content-sized canvas root collapses
+    /// here exactly as it did in the shell, shrinking the inner editor to a
+    /// thin strip; the canvas root must fill the wrapper instead.
+    struct CanvasStretchHarness {
+        canvas: Entity<BlueprintCanvasView>,
+    }
+
+    impl Render for CanvasStretchHarness {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(self.canvas.clone()))
+        }
+    }
+
+    /// Regression guard for the blueprint editor-stretch bug: in the real shell
+    /// the canvas sits under the `div().flex_1()` main-area wrapper, so a
+    /// `flex_1` canvas root collapses to content height and the inner state
+    /// editor shrinks to a ~2-row strip. The canvas root must fill the wrapper
+    /// so the editor fills the main area, mirroring the text-project path.
+    #[gpui_kit::test]
+    fn blueprint_editor_fills_the_main_area_under_the_canvas_wrapper(cx: &mut TestAppContext) {
+        init(cx);
+        let mut model = BlueprintModel::empty();
+        model.states.push(BlueprintState {
+            canvas_position_x: 200.0,
+            canvas_position_y: 200.0,
+            name: "A".into(),
+            text: String::new(),
+        });
+        let window_height = 600.0;
+        let handle = cx.open_window(size(px(800.0), px(window_height)), |_window, cx| {
+            let canvas = cx.new(|cx| BlueprintCanvasView::new(model, cx));
+            CanvasStretchHarness { canvas }
+        });
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // State A sits at (200, 200); double-click its centre to open the
+            // body editor tab, exactly like the user gesture.
+            let origin = window.find("blueprint-canvas").bounds().origin;
+            let centre = point(
+                px(f32::from(origin.x) + 255.0),
+                px(f32::from(origin.y) + 232.0),
+            );
+            let modifiers = Modifiers::default();
+            for click_count in 1..=2 {
+                window.dispatch_event(
+                    gpui_kit::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: centre,
+                        modifiers,
+                        click_count,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: centre,
+                        modifiers,
+                        click_count,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+            window.render_frame(cx);
+            // The state editor is the engine `editor::Editor`; its input-state
+            // must fill the main area, not shrink to a content-height strip.
+            let editor = window
+                .find_all("input-state")
+                .into_iter()
+                .find(|snapshot| format!("{:?}", snapshot.path()).contains("editor::Editor"))
+                .expect("the state editor should render an `input-state`");
+            let editor_height = editor.bounds().size.height.as_f32();
+            println!(
+                "DIAGNOSTIC window_height={} editor_height={}",
+                window_height, editor_height
+            );
+            assert!(
+                editor_height > window_height * 0.3,
+                "blueprint editor is {editor_height}px inside a {window_height}px window; \
+                 the canvas must fill the main-area wrapper so the editor fills"
+            );
+        });
     }
 
     #[gpui_kit::test]
@@ -1919,7 +2085,7 @@ mod tests {
         });
         let handle = cx.add_window(|_window, cx| BlueprintCanvasView::new(model, cx));
         let view = handle.root(cx).unwrap();
-        let _ = cx.update_window(handle.into(), |_, window, cx| {
+        let _ = cx.update_window(handle.clone().into(), |_, window, cx| {
             window.render_frame(cx);
             // State A sits at (200, 200); click its centre twice.
             let origin = window.find("blueprint-canvas").bounds().origin;
@@ -1962,7 +2128,9 @@ mod tests {
         });
         assert_eq!((tabs, active, renaming), (1, 1, false));
         let editor = view.read_with(cx, |view, _| view.editor_tabs[0].editor.clone());
-        editor.update(cx, |editor, cx| editor.insert_char('x', cx));
+        let _ = cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.insert("x", window, cx));
+        });
         let text = view.read_with(cx, |view, _| view.model().states[0].text.clone());
         assert_eq!(text, "x");
         // The close chip is wired through `close_editor_tab`; exercise it

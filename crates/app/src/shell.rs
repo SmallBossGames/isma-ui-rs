@@ -16,7 +16,7 @@ use gpui_kit::component::{
     ActiveTheme,
     button::{Button, ButtonVariants},
     h_flex,
-    input::InputState,
+    input::{Editor, InputState},
     label::Label,
     menu::AppMenuBar,
     popover::Popover,
@@ -32,7 +32,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AsyncApp, Bounds, ClickEvent, Context, Entity, FontWeight, IntoElement, Pixels,
-    WeakEntity, Window, div, prelude::*, px,
+    WeakEntity, Window,
+    base::input::{Position, RopeExt},
+    div,
+    prelude::*,
+    px, relative,
 };
 use isma_domain::{
     blueprint::{BlueprintModel, to_lisma_text},
@@ -50,6 +54,7 @@ use isma_domain::{
 
 use crate::{
     actions::*,
+    highlighter::set_highlight_theme,
     problems_panel::{self, ProblemRow, problem_matches},
     settings_panel::SettingsPanel,
     state::{AppState, LiveStats, Project, Task, TaskStatus},
@@ -137,7 +142,11 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let state = cx.new(|_| AppState::new(methods, local_config.clone()));
+        // The engine editors subscribe to window focus and activation, so
+        // they can only be created inside a window; hand the state the
+        // handle of the one being opened.
+        let window_handle = window.window_handle();
+        let state = cx.new(|_| AppState::new(methods, local_config.clone(), Some(window_handle)));
         // The facade exists when a backend is declared and its tools
         // resolve; every backend's tools then resolve lazily through the
         // config layers, and an unconfigured tool degrades to a config
@@ -215,10 +224,7 @@ impl ShellView {
     // same actions into these methods.
 
     fn new_text(&mut self, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            state.push_text("New model".into(), None, String::new(), cx);
-        });
-        cx.notify();
+        self.open_text_project("New model".into(), None, String::new(), cx);
     }
 
     fn new_blueprint(&mut self, cx: &mut Context<Self>) {
@@ -226,6 +232,62 @@ impl ShellView {
             state.push_blueprint("New statechart".into(), None, BlueprintModel::empty(), cx);
         });
         cx.notify();
+    }
+
+    /// Pushes a text project and guarantees a live editor. The engine editor
+    /// can only be created inside the window, and a menu click or key
+    /// binding dispatches *inside* a window update — where the nested
+    /// `window.update` of the creation fails — so when the push-time
+    /// creation hits that, the editor is created on the next tick (once the
+    /// window update has returned), attached, and the shell redraws.
+    fn open_text_project(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.update(cx, |state, cx| {
+            state.push_text(name, path.clone(), text.clone(), cx)
+        });
+        let editorless = self
+            .state
+            .read(cx)
+            .projects
+            .iter()
+            .any(|project| project.id == id && project.editor.is_none());
+        if editorless {
+            self.attach_text_editor_later(id, path.as_ref(), &text, cx);
+        }
+        cx.notify();
+    }
+
+    /// The deferred half of [`Self::open_text_project`]: retries the editor
+    /// creation once the dispatching window update has returned, then
+    /// notifies the shell so the editor appears without waiting for input.
+    fn attach_text_editor_later(
+        &mut self,
+        id: usize,
+        path: Option<&PathBuf>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let text = text.to_string();
+        let path = path.cloned();
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let Some((editor, gutter)) = state.update(cx, |state, cx| {
+                state.spawn_text_editor(path.as_ref(), &text, cx)
+            }) else {
+                // No window, or it went away: the tab stays text-only.
+                return;
+            };
+            state.update(cx, |state, _| state.attach_text_editor(id, editor, gutter));
+            if let Some(shell) = this.upgrade() {
+                let _ = shell.update(cx, |_, cx| cx.notify());
+            }
+        });
     }
 
     fn open(&mut self, cx: &mut Context<Self>) {
@@ -264,18 +326,24 @@ impl ShellView {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.to_string_lossy().to_string());
             let path = path.clone();
-            self.state.update(cx, |state, cx| match detect_kind(&path) {
+            match detect_kind(&path) {
                 Some(isma_domain::project::ProjectKind::Blueprint) => {
                     match BlueprintModel::from_json(&text) {
-                        Ok(model) => state.push_blueprint(name, Some(path), model, cx),
-                        Err(_) => state.push_text(name, Some(path), text, cx),
+                        Ok(model) => {
+                            self.state.update(cx, |state, cx| {
+                                state.push_blueprint(name, Some(path), model, cx)
+                            });
+                        }
+                        Err(_) => self.open_text_project(name, Some(path), text, cx),
                     }
                 }
                 Some(isma_domain::project::ProjectKind::Legacy) => {
-                    state.status_text = "Legacy .im files are no longer supported.".to_string();
+                    self.state.update(cx, |state, _| {
+                        state.status_text = "Legacy .im files are no longer supported.".to_string()
+                    });
                 }
-                _ => state.push_text(name, Some(path), text, cx),
-            });
+                _ => self.open_text_project(name, Some(path), text, cx),
+            }
         }
         cx.notify();
     }
@@ -427,32 +495,36 @@ impl ShellView {
                 }
                 cx.background_executor().timer(RUN_POLL_INTERVAL).await;
             };
-            state.update(cx, |state, _| match outcome {
-                Ok(result) => {
-                    let errors: Vec<ErrorInfo> = result
-                        .errors
-                        .iter()
-                        .map(|error| to_error_info(error, &model))
-                        .collect();
-                    // The diagnostics land on the project whose source was
-                    // verified, together with the text they describe.
-                    if let Some(project) = state.active_mut() {
-                        project.diagnostics = errors;
-                        project.diagnostics_source = Some(model.full_text.clone());
+            state.update(cx, |state, cx| {
+                match outcome {
+                    Ok(result) => {
+                        let errors: Vec<ErrorInfo> = result
+                            .errors
+                            .iter()
+                            .map(|error| to_error_info(error, &model))
+                            .collect();
+                        // The diagnostics land on the project whose source was
+                        // verified, together with the text they describe.
+                        if let Some(project) = state.active_mut() {
+                            project.diagnostics = errors;
+                            project.diagnostics_source = Some(model.full_text.clone());
+                        }
+                        state.status_text = if result.errors.is_empty() {
+                            "Model verified".to_string()
+                        } else {
+                            format!("{} errors", result.errors.len())
+                        };
                     }
-                    state.status_text = if result.errors.is_empty() {
-                        "Model verified".to_string()
-                    } else {
-                        format!("{} errors", result.errors.len())
-                    };
-                }
-                Err(error) => {
-                    if let Some(project) = state.active_mut() {
-                        project.diagnostics.clear();
-                        project.diagnostics_source = None;
+                    Err(error) => {
+                        if let Some(project) = state.active_mut() {
+                            project.diagnostics.clear();
+                            project.diagnostics_source = None;
+                        }
+                        state.status_text = error.to_string();
                     }
-                    state.status_text = error.to_string();
                 }
+                // The squiggles and gutter markers follow the panel's rows.
+                state.sync_editor_diagnostics(cx);
             });
             let _ = shell.update(cx, |_, cx| cx.notify());
         })
@@ -524,8 +596,14 @@ impl ShellView {
                 let mut done = false;
                 while let Ok(event) = event_rx.try_recv() {
                     let mut finished = false;
-                    state.update(cx, |state, _| {
+                    // Compile failures project onto the editor as squiggles
+                    // and gutter markers, like the panel's rows.
+                    let compile_errors = matches!(event, RunEvent::CompileErrors(..));
+                    state.update(cx, |state, cx| {
                         finished = dispatch_run_event(state, task_id, event);
+                        if compile_errors {
+                            state.sync_editor_diagnostics(cx);
+                        }
                     });
                     done |= finished;
                 }
@@ -920,7 +998,10 @@ impl ShellView {
                     project
                         .editor
                         .clone()
-                        .map(|editor| editor.into_any_element())
+                        // The engine input defaults a multi-line editor to
+                        // content height; ask for the full frame so it fills
+                        // the main area instead of a thin strip at the top.
+                        .map(|editor| Editor::new(&editor).h(relative(1.0)).into_any_element())
                 })
         });
         match view {
@@ -956,8 +1037,16 @@ impl ShellView {
             .active()
             .and_then(|project| project.editor.clone());
         if let Some(editor) = editor {
-            editor.update(cx, |editor, cx| {
-                editor.goto(row.max(1) as usize, column.max(0) as usize, window, cx);
+            editor.update(cx, move |editor, cx| {
+                editor.focus(window, cx);
+                // The caret lands on the diagnostic's position, clamped into
+                // the buffer, and the view scrolls it into view.
+                let line = (row.max(1) as usize)
+                    .saturating_sub(1)
+                    .min(editor.text().lines_len().saturating_sub(1));
+                let position = Position::new(line as u32, column.max(0) as u32);
+                let offset = editor.text().position_to_offset(&position);
+                editor.set_selected_range(offset..offset, cx);
             });
         }
         cx.notify();
@@ -977,7 +1066,7 @@ impl ShellView {
             };
             let total = project.diagnostics.len();
             let stale = match (&project.diagnostics_source, &project.editor) {
-                (Some(recorded), Some(editor)) => editor.read(cx).text() != *recorded,
+                (Some(recorded), Some(editor)) => editor.read(cx).text().to_string() != *recorded,
                 _ => false,
             };
             if stale || total == 0 {
@@ -986,7 +1075,7 @@ impl ShellView {
             let text = project
                 .editor
                 .as_ref()
-                .map(|editor| editor.read(cx).text())
+                .map(|editor| editor.read(cx).text().to_string())
                 .unwrap_or_default();
             let lines: Vec<&str> = text.lines().collect();
             let rows = project
@@ -1850,6 +1939,10 @@ impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_bounds = Some(window.bounds());
         self.last_maximized = window.is_maximized();
+        // The highlighter paints with the app palette; refresh it every frame
+        // so a system light/dark switch takes effect without a restart (the
+        // engine hands the highlighter only its own theme-locked resolver).
+        set_highlight_theme(cx.theme());
         // Settings loaded externally: rebuild the panel so its inputs show the
         // new parameters (setting a value needs a window, which only render has).
         if self.state.read(cx).settings_dirty {
@@ -1903,7 +1996,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use gpui_kit::{IntoElement, TestAppContext, point, px, size};
+    use gpui_kit::{IntoElement, TestAppContext, base::input::RopeExt, point, px, size};
 
     use super::{
         PROMPT_STALL_TIMEOUT, RunEvent, RunProgress, ShellView, dispatch_run_event, ellipsis,
@@ -2035,6 +2128,65 @@ mod tests {
         });
         let projects = shell.read_with(cx, |shell, cx| shell.state.read(cx).projects.len());
         assert_eq!(projects, 1);
+    }
+
+    /// The menu and the key binding dispatch `NewText` through the window's
+    /// dispatch tree into the shell's global action listener; the click must
+    /// end in a text project that is active and carries a live editor, not
+    /// just a tab entry.
+    #[gpui_kit::test]
+    fn new_text_action_creates_an_editable_text_project(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                default_backend(),
+                window,
+                cx,
+            )
+        });
+        // The same entry point a menu click or Ctrl+N takes: dispatch the
+        // action into the window's dispatch tree; it bubbles to the global
+        // listener bound in `ShellView::new`.
+        cx.dispatch_action(super::NewText);
+        cx.run_until_parked();
+        let (count, active, editable) = shell.read_with(cx, |shell, cx| {
+            let state = shell.state.read(cx);
+            (
+                state.projects.len(),
+                state.active().map(|project| project.name.clone()),
+                state
+                    .active()
+                    .and_then(|project| project.editor.clone())
+                    .map(|editor| editor.read(cx).text().to_string()),
+            )
+        });
+        assert_eq!(count, 1, "New text must create exactly one project");
+        assert_eq!(active.as_deref(), Some("New model"));
+        assert!(
+            editable.is_some(),
+            "the new text project must open with a live editor"
+        );
+        // The attached editor must reach the screen: render a frame and find
+        // it in the main area's dispatch tree, not just in the state.
+        cx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt;
+            window.render_frame(cx);
+            let editor = window
+                .find_all("input-state")
+                .into_iter()
+                .find(|snapshot| format!("{:?}", snapshot.path()).contains("editor::Editor"))
+                .expect("the new text project must render its editor in the main area");
+            assert!(
+                editor.bounds().size.height.as_f32() > 0.0,
+                "the rendered editor must have a visible height"
+            );
+        });
     }
 
     /// The portal outcome seam: selections pass through, cancelling stays
@@ -2371,10 +2523,12 @@ mod tests {
         assert_eq!(rows[0].message, "missing semicolon");
         // An edit after the check: the rows describe a buffer that no
         // longer exists, so the panel reports staleness instead.
-        shell.update(cx, |shell, cx| {
-            shell.state.update(cx, |state, cx| {
-                let editor = state.active().unwrap().editor.clone().unwrap();
-                editor.update(cx, |editor, cx| editor.insert_char('x', cx));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.state.update(cx, |state, cx| {
+                    let editor = state.active().unwrap().editor.clone().unwrap();
+                    editor.update(cx, |editor, cx| editor.insert("x", window, cx));
+                });
             });
         });
         let (rows, total, stale) = shell.read_with(cx, |shell, cx| shell.problems_view(cx));
@@ -2425,8 +2579,69 @@ mod tests {
                 .read(cx)
                 .active()
                 .and_then(|project| project.editor.clone())
-                .map(|editor| editor.read(cx).caret())
+                .map(|editor| {
+                    let editor = editor.read(cx);
+                    editor.text().offset_to_position(editor.cursor())
+                })
         });
-        assert_eq!(caret, Some((1, 1)));
+        // The caret lands on the diagnostic's position: row 2, column 1 of
+        // "alpha\nbeta".
+        assert_eq!(
+            caret.map(|position| (position.line, position.character)),
+            Some((1, 1))
+        );
+    }
+
+    /// Regression guard for the editor-stretch bug: in the real shell the
+    /// editor is nested under `h_flex().items_stretch()` and a
+    /// `v_flex().flex_1()`, so this exercises the full height-propagation
+    /// chain. The engine editor must fill the main area instead of shrinking
+    /// to a content-height strip.
+    #[gpui_kit::test]
+    fn editor_fills_the_main_area_in_the_real_shell(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                default_backend(),
+                window,
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                state.push_text("one".into(), None, "alpha\nbeta\ngamma\ndelta".into(), cx);
+            });
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let window_height = window.bounds().size.height.as_f32();
+            // The settings panel's inputs also register an `input-state`, so a
+            // bare `find` is ambiguous; the main-area editor is the match under
+            // the multi-line `editor::Editor`.
+            let editor = window
+                .find_all("input-state")
+                .into_iter()
+                .find(|snapshot| format!("{:?}", snapshot.path()).contains("editor::Editor"))
+                .expect("the main-area editor should render an `input-state`");
+            let editor_height = editor.bounds().size.height.as_f32();
+            println!(
+                "DIAGNOSTIC window_height={} editor_height={} ratio={:.2}",
+                window_height,
+                editor_height,
+                editor_height / window_height
+            );
+            assert!(
+                editor_height > window_height * 0.3,
+                "editor is {editor_height}px inside a {window_height}px window; it must \
+                 fill the main area, not shrink to content height"
+            );
+        });
     }
 }

@@ -448,7 +448,7 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default(), None));
         let state_for_view = state.clone();
         let (panel, _context) = cx.add_window_view(move |window, cx| {
             SettingsPanel::new(state_for_view, default_backend(), backends(), window, cx)
@@ -483,7 +483,7 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default(), None));
         let handle = cx.add_window(move |window, cx| {
             SettingsPanel::new(state, default_backend(), backends(), window, cx)
         });
@@ -514,7 +514,7 @@ mod tests {
             crate::actions::bind(cx);
             crate::actions::set_menus(cx);
         });
-        let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+        let state = cx.new(|_| AppState::new(Vec::new(), Default::default(), None));
         let (panel, context) = cx.add_window_view(move |window, cx| {
             SettingsPanel::new(state.clone(), default_backend(), backends(), window, cx)
         });
@@ -536,7 +536,7 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         for expected in backends() {
-            let state = cx.new(|_| AppState::new(Vec::new(), Default::default()));
+            let state = cx.new(|_| AppState::new(Vec::new(), Default::default(), None));
             let all = backends();
             let initial = expected.clone();
             let (panel, _context) = cx.add_window_view(move |window, cx| {

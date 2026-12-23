@@ -2,9 +2,10 @@
 //! per-project problems and task tracking. One owner for the shell's views;
 //! commands mutate it through [`AppState`].
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
-use gpui_kit::{App, AppContext, Entity};
+use gpui_kit::base::input::EditorState;
+use gpui_kit::{AnyWindowHandle, App, AppContext, Context, Entity};
 use isma_domain::{
     blueprint::BlueprintModel,
     external::{lsp::LspClient, lsp_manager::LspProcessManager},
@@ -12,7 +13,10 @@ use isma_domain::{
     simulation_parameters::SimulationParameters,
 };
 
-use crate::{blueprint_canvas::BlueprintCanvasView, editor::TextView};
+use crate::{
+    blueprint_canvas::BlueprintCanvasView,
+    highlighter::{ErrorGutter, diagnostics_for, error_rows, lisma_highlighter_factory},
+};
 
 /// One open project: a tab in the editor pane.
 pub struct Project {
@@ -22,7 +26,10 @@ pub struct Project {
     pub body: ProjectBody,
     /// Live editor buffer; the saved text in [`ProjectBody`] mirrors it on
     /// save so persistence keeps working without the entity.
-    pub editor: Option<Entity<TextView>>,
+    pub editor: Option<Entity<EditorState>>,
+    /// The error-gutter provider marking diagnostic rows in the editor;
+    /// kept here so the shell can update it when diagnostics change.
+    pub gutter: Option<Rc<ErrorGutter>>,
     /// Live statechart canvas; the saved model in [`ProjectBody`] mirrors it
     /// on save.
     pub canvas: Option<Entity<BlueprintCanvasView>>,
@@ -49,6 +56,7 @@ impl Project {
             path,
             body: ProjectBody::Text(text),
             editor: None,
+            gutter: None,
             canvas: None,
             diagnostics: Vec::new(),
             diagnostics_source: None,
@@ -67,11 +75,40 @@ impl Project {
             path,
             body: ProjectBody::Blueprint(model),
             editor: None,
+            gutter: None,
             canvas: None,
             diagnostics: Vec::new(),
             diagnostics_source: None,
         }
     }
+}
+
+/// Creates the engine editor for a text project: the LISMA highlighter
+/// factory (carrying the shared LSP session when there is one), the error
+/// gutter collection and the initial text. `None` when the window handle
+/// is gone or busy: a nested `window.update` fails while an action
+/// dispatch runs inside one.
+fn create_editor(
+    lsp: Option<Arc<LspClient>>,
+    doc_id: Option<String>,
+    text: &str,
+    gutter: Rc<ErrorGutter>,
+    window: &AnyWindowHandle,
+    cx: &mut App,
+) -> Option<Entity<EditorState>> {
+    window
+        .clone()
+        .update(cx, |_root, window, cx| {
+            cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_highlighter_factory(lisma_highlighter_factory(lsp, doc_id), cx);
+                state.set_highlighter("lisma", cx);
+                state.create_line_decorations_collection(gutter, cx);
+                state.set_value(text, window, cx);
+                state
+            })
+        })
+        .ok()
 }
 
 /// Live observability stats of an in-progress run, refreshed by progress
@@ -136,11 +173,19 @@ pub struct AppState {
     lsp_manager: Option<LspProcessManager>,
     /// Machine-local tool paths; the LSP session resolves through these.
     local_config: crate::config::LocalConfig,
+    /// The window hosting the engine editors: every text project's
+    /// [`EditorState`] subscribes to window focus and activation, so it can
+    /// only be created inside a window.
+    window: Option<AnyWindowHandle>,
     next_id: usize,
 }
 
 impl AppState {
-    pub fn new(methods: Vec<String>, local_config: crate::config::LocalConfig) -> Self {
+    pub fn new(
+        methods: Vec<String>,
+        local_config: crate::config::LocalConfig,
+        window: Option<AnyWindowHandle>,
+    ) -> Self {
         let mut parameters = SimulationParameters::default();
         // The references start on the first method the runner offers; an
         // empty selection would leave the settings select on its placeholder.
@@ -156,6 +201,7 @@ impl AppState {
             methods,
             parameters,
             local_config,
+            window,
             ..Default::default()
         }
     }
@@ -165,18 +211,102 @@ impl AppState {
         self.next_id
     }
 
-    pub fn push_text(&mut self, name: String, path: Option<PathBuf>, text: String, cx: &mut App) {
+    /// Pushes a text project and selects it; returns its id. The editor is
+    /// created immediately when the window is free — otherwise the project
+    /// lands editor-less and [`Self::spawn_text_editor`] retries on a later
+    /// tick: the menu and key-binding dispatch runs inside a window update,
+    /// where the nested `window.update` of the creation fails.
+    pub fn push_text(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        text: String,
+        cx: &mut App,
+    ) -> usize {
         let id = self.next_id();
-        let editor = cx.new(|cx| TextView::new(&text, cx));
+        let (editor, gutter) = self.spawn_text_editor(path.as_ref(), &text, cx).unzip();
         let mut project = Project::new_text(id, name, path, text);
-        if let (Some(client), Some(path)) = (self.lsp_client(), project.path.clone()) {
-            editor.update(cx, |editor, cx| {
-                editor.attach_lsp(client, path.to_string_lossy().into_owned(), cx);
-            });
-        }
-        project.editor = Some(editor);
+        project.gutter = gutter;
+        project.editor = editor;
         self.projects.push(project);
         self.active = Some(self.projects.len() - 1);
+        id
+    }
+
+    /// Creates the engine editor for a text project: the LISMA highlighter
+    /// factory (carrying the shared LSP session when there is one), the
+    /// error-gutter collection and the initial text. The LSP session starts
+    /// lazily and is shared; without it (or for path-less projects)
+    /// highlighting stays local, like the reference's best-effort path.
+    ///
+    /// `None` when there is no window handle or the window is busy — a
+    /// nested `window.update` fails while an action dispatch runs inside
+    /// one — in which case callers retry via [`Self::attach_text_editor`].
+    pub fn spawn_text_editor(
+        &mut self,
+        path: Option<&PathBuf>,
+        text: &str,
+        cx: &mut App,
+    ) -> Option<(Entity<EditorState>, Rc<ErrorGutter>)> {
+        let lsp = self.lsp_client();
+        let doc_id = path.map(|path| path.to_string_lossy().into_owned());
+        let gutter = Rc::new(ErrorGutter::default());
+        let window = self.window.as_ref()?;
+        let editor = create_editor(lsp, doc_id, text, gutter.clone(), window, cx)?;
+        Some((editor, gutter))
+    }
+
+    /// Attaches an editor created after the push (the window was busy at
+    /// push time): the tab becomes editable and the gutter starts marking
+    /// diagnostic rows.
+    pub fn attach_text_editor(
+        &mut self,
+        id: usize,
+        editor: Entity<EditorState>,
+        gutter: Rc<ErrorGutter>,
+    ) {
+        if let Some(project) = self.projects.iter_mut().find(|project| project.id == id) {
+            project.editor = Some(editor);
+            project.gutter = Some(gutter);
+        }
+    }
+
+    /// Projects the active project's compiler diagnostics onto its editor:
+    /// red squiggles and gutter markers. Called right after Verify or Run
+    /// updates the diagnostics. Rows whose recorded source no longer matches
+    /// the buffer are skipped, mirroring the panel's staleness rule.
+    pub fn sync_editor_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.active() else {
+            return;
+        };
+        let Some(editor) = project.editor.clone() else {
+            return;
+        };
+        let gutter = project.gutter.clone();
+        let source = project.diagnostics_source.clone();
+        let errors = project.diagnostics.clone();
+        let live = editor.read(cx).text().to_string();
+        let fresh = source.as_deref() == Some(live.as_str());
+        editor.update(cx, |editor, cx| {
+            // Compute first: `diagnostics_mut` borrows the editor mutably.
+            let diagnostics = if fresh {
+                diagnostics_for(editor.text(), &errors)
+            } else {
+                Vec::new()
+            };
+            if let Some(set) = editor.diagnostics_mut() {
+                set.clear();
+                set.extend(diagnostics);
+            }
+            cx.notify();
+        });
+        if let Some(gutter) = gutter {
+            gutter.set_rows(if fresh {
+                error_rows(&errors)
+            } else {
+                Vec::new()
+            });
+        }
     }
 
     /// The shared LSP session, started on first use; `None` when the
@@ -222,7 +352,10 @@ impl AppState {
     /// writing.
     pub fn sync_editors(&mut self, cx: &App) {
         for project in &mut self.projects {
-            let text = project.editor.as_ref().map(|editor| editor.read(cx).text());
+            let text = project
+                .editor
+                .as_ref()
+                .map(|editor| editor.read(cx).text().to_string());
             if let (Some(text), ProjectBody::Text(slot)) = (text, &mut project.body) {
                 *slot = text;
             }
