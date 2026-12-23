@@ -10,8 +10,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveText,
-    IntoElement, KeyDownEvent, Pixels, Render, SharedString, StyledText, TextRun, WeakEntity,
-    Window, font, hsla, prelude::*, px,
+    IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle, SharedString, StyledText, TextRun,
+    WeakEntity, Window, font, hsla, prelude::*, px,
 };
 use isma_domain::external::lsp::{LspClient, Token};
 
@@ -132,6 +132,9 @@ pub struct TextView {
     lines: Vec<String>,
     caret: (usize, usize),
     focus_handle: FocusHandle,
+    /// Scroll state of the line container; [`Self::goto`] scrolls the
+    /// target row into view through it.
+    scroll_handle: ScrollHandle,
     /// LSP session for this document; `None` keeps the local tokenizer.
     lsp: Option<Arc<LspClient>>,
     doc_id: Option<String>,
@@ -151,6 +154,7 @@ impl TextView {
             lines: text.split('\n').map(str::to_string).collect(),
             caret: (0, 0),
             focus_handle,
+            scroll_handle: ScrollHandle::default(),
             lsp: None,
             doc_id: None,
             server_tokens: Vec::new(),
@@ -277,7 +281,13 @@ impl TextView {
 
     fn clamp_caret(&mut self) {
         let line = self.caret.0.min(self.lines.len().saturating_sub(1));
-        let column = self.caret.1.min(self.line().chars().count());
+        // The column clamps against the clamped line, not the pre-clamp
+        // caret row: a jump past the end lands on the last character of
+        // the last line, not at column 0.
+        let column = self
+            .caret
+            .1
+            .min(self.lines.get(line).map_or(0, |line| line.chars().count()));
         self.caret = (line, column);
     }
 
@@ -568,6 +578,24 @@ impl TextView {
         cx.notify();
     }
 
+    /// Moves the caret to a 1-based `row` and 0-based `column`, focuses the
+    /// editor and scrolls the row into view — the problems panel's
+    /// click-to-jump entry point. Out-of-range positions clamp into the
+    /// buffer; a row the container has not laid out yet scrolls once its
+    /// bounds exist.
+    pub fn goto(&mut self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.set_caret(row.saturating_sub(1), column);
+        self.scroll_handle.scroll_to_item(self.caret.0);
+        cx.notify();
+    }
+
+    /// The caret as `(0-based line, 0-based column)`.
+    #[cfg(test)]
+    pub fn caret(&self) -> (usize, usize) {
+        self.caret
+    }
+
     /// Per-byte merge of the server's semantic tokens over the local
     /// tokenizer: the server's lexer is authoritative where it answers, the
     /// local rule set fills every byte the server stays silent on (strings,
@@ -767,6 +795,7 @@ impl Render for TextView {
             .min_h_0()
             .px_2()
             .py_1()
+            .track_scroll(&self.scroll_handle)
             .track_focus(&self.focus_handle)
             .key_context("editor")
             .on_click(move |_, window, cx| {
@@ -817,6 +846,23 @@ mod tests {
             crate::actions::set_menus(cx);
         });
         cx.add_window_view(|_window, cx| TextView::new(text, cx)).0
+    }
+
+    /// The problems panel's click-to-jump target: `goto` places the caret at
+    /// the 1-based row and 0-based column and clamps out-of-range positions
+    /// into the buffer.
+    #[gpui_kit::test]
+    fn goto_places_and_clamps_the_caret(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|_window, cx| TextView::new("one\ntwo\nthree", cx));
+        view.update_in(cx, |view, window, cx| view.goto(2, 1, window, cx));
+        assert_eq!(view.read_with(cx, |view, _| view.caret()), (1, 1));
+        // Past the end: the row clamps to the last line, the column to its
+        // last character position.
+        view.update_in(cx, |view, window, cx| view.goto(99, 99, window, cx));
+        assert_eq!(view.read_with(cx, |view, _| view.caret()), (2, 5));
     }
 
     #[gpui_kit::test]

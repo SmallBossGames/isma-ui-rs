@@ -1,5 +1,5 @@
 //! The main window shell: menu bar, toolbar, editor tabs with the settings
-//! panel beside them, the error list and the simulation process bar.
+//! panel beside them, the problems panel and the simulation process bar.
 
 use std::{
     path::{Path, PathBuf},
@@ -15,8 +15,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme,
     button::{Button, ButtonVariants},
-    collapsible::Collapsible,
     h_flex,
+    input::InputState,
     label::Label,
     menu::AppMenuBar,
     popover::Popover,
@@ -50,13 +50,17 @@ use isma_domain::{
 
 use crate::{
     actions::*,
+    problems_panel::{self, ProblemRow, problem_matches},
     settings_panel::SettingsPanel,
     state::{AppState, LiveStats, Project, Task, TaskStatus},
 };
 
 /// Events from the background simulation thread into the UI task.
 enum RunEvent {
-    CompileErrors(Vec<ErrorInfo>),
+    /// Compile diagnostics plus the exact source text they describe: the
+    /// problems panel stores both on the project so the rows can be
+    /// matched against the buffer and flagged stale after an edit.
+    CompileErrors(Vec<ErrorInfo>, String),
     Failed(String),
     Started {
         simulation_id: u64,
@@ -96,10 +100,9 @@ enum Command {
 const RUN_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Structural layout: the fixed menu bar height, the settings panel width,
-/// and the scrollable ceilings of the error list and the tasks popover.
+/// and the tasks popover's scrollable ceiling.
 const MENU_BAR_HEIGHT: Pixels = px(30.0);
 const SETTINGS_PANEL_WIDTH: Pixels = px(260.0);
-const ERROR_LIST_MAX_HEIGHT: Pixels = px(200.0);
 const TASKS_POPOVER_MAX_HEIGHT: Pixels = px(420.0);
 
 pub struct ShellView {
@@ -107,7 +110,12 @@ pub struct ShellView {
     menu_bar: Entity<AppMenuBar>,
     settings: Entity<SettingsPanel>,
     facade: Option<Arc<SimulationServerFacade>>,
-    error_list_open: bool,
+    /// Whether the problems panel's list is expanded (the header always
+    /// shows).
+    problems_open: bool,
+    /// The problems panel's filter text; rows match on message, context
+    /// and position.
+    problems_filter: Entity<InputState>,
     /// Last window geometry seen during render; persisted on exit.
     last_bounds: Option<Bounds<Pixels>>,
     last_maximized: bool,
@@ -168,7 +176,11 @@ impl ShellView {
             menu_bar: AppMenuBar::new(cx),
             settings,
             facade,
-            error_list_open: false,
+            problems_open: false,
+            problems_filter: {
+                let window_ref = &mut *window;
+                cx.new(move |cx| InputState::new(window_ref, cx).placeholder("Filter problems"))
+            },
             last_bounds: Some(window.bounds()),
             last_maximized: window.is_maximized(),
             local_config,
@@ -417,11 +429,17 @@ impl ShellView {
             };
             state.update(cx, |state, _| match outcome {
                 Ok(result) => {
-                    state.errors = result
+                    let errors: Vec<ErrorInfo> = result
                         .errors
                         .iter()
                         .map(|error| to_error_info(error, &model))
                         .collect();
+                    // The diagnostics land on the project whose source was
+                    // verified, together with the text they describe.
+                    if let Some(project) = state.active_mut() {
+                        project.diagnostics = errors;
+                        project.diagnostics_source = Some(model.full_text.clone());
+                    }
                     state.status_text = if result.errors.is_empty() {
                         "Model verified".to_string()
                     } else {
@@ -429,7 +447,10 @@ impl ShellView {
                     };
                 }
                 Err(error) => {
-                    state.errors.clear();
+                    if let Some(project) = state.active_mut() {
+                        project.diagnostics.clear();
+                        project.diagnostics_source = None;
+                    }
                     state.status_text = error.to_string();
                 }
             });
@@ -914,46 +935,83 @@ impl ShellView {
         }
     }
 
-    /// The collapsible error list between the editor and the process bar.
-    fn render_error_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell: WeakEntity<ShellView> = cx.entity().downgrade();
-        let errors: Vec<ErrorInfo> = self.state.read(cx).errors.clone();
-        Collapsible::new()
-            .open(self.error_list_open)
-            .child(
-                Button::new("error-list-header")
-                    .label("Error list")
-                    .outline()
-                    .compact()
-                    .aria_expanded(self.error_list_open)
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.error_list_open = !shell.error_list_open;
-                            cx.notify();
-                        });
-                    }),
-            )
-            .content(
-                v_flex()
-                    .max_h(ERROR_LIST_MAX_HEIGHT)
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .pb_2()
-                    .when(errors.is_empty(), |this| {
-                        this.child(Label::new("No errors").text_color(cx.theme().muted_foreground))
-                    })
-                    .children(errors.into_iter().map(|error| {
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(Label::new(error.row.to_string()).w_10())
-                            .child(Label::new(error.position.to_string()).w_12())
-                            .child(Label::new(error.fragment_name.clone()).w_40())
-                            .child(Label::new(error.message.clone()).flex_1())
-                            .into_any_element()
-                    })),
-            )
-            .into_any_element()
+    /// Whether the problems panel's list is expanded.
+    pub(crate) fn toggle_problems(&mut self) {
+        self.problems_open = !self.problems_open;
+    }
+
+    /// Moves the active text project's editor caret to a diagnostic's
+    /// position and focuses it — the problems panel's click-to-jump target.
+    /// Blueprint projects have no text editor, so the jump is a no-op there.
+    pub(crate) fn jump_to_problem(
+        &mut self,
+        row: i32,
+        column: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self
+            .state
+            .read(cx)
+            .active()
+            .and_then(|project| project.editor.clone());
+        if let Some(editor) = editor {
+            editor.update(cx, |editor, cx| {
+                editor.goto(row.max(1) as usize, column.max(0) as usize, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The problems panel's view of the active project's diagnostics: the
+    /// filtered rows, the total count behind the badge, and whether the
+    /// recorded source no longer matches the project's current text (the
+    /// rows would then describe a buffer that no longer exists).
+    fn problems_view(&self, cx: &App) -> (Vec<ProblemRow>, usize, bool) {
+        let filter = self
+            .problems_filter
+            .read_with(cx, |input, _| input.value().to_string());
+        self.state.read_with(cx, |state, cx| {
+            let Some(project) = state.active() else {
+                return (Vec::new(), 0, false);
+            };
+            let total = project.diagnostics.len();
+            let stale = match (&project.diagnostics_source, &project.editor) {
+                (Some(recorded), Some(editor)) => editor.read(cx).text() != *recorded,
+                _ => false,
+            };
+            if stale || total == 0 {
+                return (Vec::new(), total, stale);
+            }
+            let text = project
+                .editor
+                .as_ref()
+                .map(|editor| editor.read(cx).text())
+                .unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let rows = project
+                .diagnostics
+                .iter()
+                .map(|error| problem_row_for(error, &lines))
+                .filter(|row| problem_matches(row, &filter))
+                .collect();
+            (rows, total, false)
+        })
+    }
+
+    /// The problems panel docked between the editor area and the process
+    /// bar: the active project's compiler diagnostics, click-to-jump.
+    fn render_problems_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (rows, total, stale) = self.problems_view(cx);
+        problems_panel::render(
+            rows,
+            total,
+            stale,
+            self.problems_filter.clone(),
+            self.problems_open,
+            cx.entity().downgrade(),
+            cx,
+        )
     }
 
     /// The bottom status bar: the run command, the live runner state, and
@@ -1036,6 +1094,7 @@ fn run_thread(
                     .iter()
                     .map(|error| to_error_info(error, &model))
                     .collect(),
+                model.full_text.clone(),
             ));
             return;
         }
@@ -1141,8 +1200,14 @@ fn run_context(parameters: &SimulationParameters, backend: &BackendSpec, model_i
 /// (compilation errors, failure or completion), which stops the drain loop.
 fn dispatch_run_event(state: &mut AppState, task_id: usize, event: RunEvent) -> bool {
     match event {
-        RunEvent::CompileErrors(errors) => {
-            state.errors = errors;
+        RunEvent::CompileErrors(errors, source) => {
+            // Diagnostics belong to the project whose source produced
+            // them: store them (and the text they describe) there, so
+            // switching tabs never surfaces another model's rows.
+            if let Some(project) = state.active_mut() {
+                project.diagnostics = errors;
+                project.diagnostics_source = Some(source);
+            }
             state.is_running = false;
             state.status_text = "Compilation failed".to_string();
             finish_task(state, task_id, Err("Compilation failed".into()));
@@ -1620,6 +1685,26 @@ fn to_error_info(error: &CompilationError, model: &LismaTextModel) -> ErrorInfo 
     }
 }
 
+/// One diagnostic as a problems-panel row: the position, the source line it
+/// points at (empty when positionless or the row is out of range) and the
+/// message.
+fn problem_row_for(error: &ErrorInfo, lines: &[&str]) -> ProblemRow {
+    let context = if error.row >= 1 && error.position >= 0 {
+        lines
+            .get((error.row - 1) as usize)
+            .copied()
+            .unwrap_or_default()
+    } else {
+        ""
+    };
+    ProblemRow {
+        row: error.row,
+        col: error.position,
+        context: context.to_string(),
+        message: error.message.clone(),
+    }
+}
+
 /// Applies a run outcome to its task: completed with file, columns and
 /// details, or failed with the message.
 fn finish_task(
@@ -1806,7 +1891,7 @@ impl Render for ShellView {
                             .child(self.settings.clone()),
                     ),
             )
-            .child(self.render_error_list(cx))
+            .child(self.render_problems_panel(cx))
             .child(self.render_process_bar(cx))
             .into_any_element()
     }
@@ -1825,8 +1910,9 @@ mod tests {
         format_model_time, format_run_stats, prompt_paths_result, prompt_stalled_message,
         run_details,
     };
-    use crate::state::{AppState, LiveStats, Task, TaskStatus};
+    use crate::state::{AppState, LiveStats, Project, Task, TaskStatus};
     use crate::test_support::default_backend;
+    use isma_domain::models::ErrorInfo;
 
     #[test]
     fn ellipsis_truncates_with_a_character() {
@@ -2185,5 +2271,162 @@ mod tests {
         // 2 s the fake start is old, and the parts add up exactly.
         assert!(total >= 2000, "{time}");
         assert_eq!(simulation + compile, total, "{time}");
+    }
+
+    /// Compile diagnostics land on the project whose source produced them
+    /// and nowhere else: switching tabs must not surface another model's
+    /// rows, and the recorded source travels with them so the panel can
+    /// flag them stale after an edit.
+    #[test]
+    fn compile_errors_scope_to_the_active_project() {
+        let mut state = AppState::default();
+        state
+            .projects
+            .push(Project::new_text(1, "one".into(), None, "first".into()));
+        state
+            .projects
+            .push(Project::new_text(2, "two".into(), None, "second".into()));
+        state.active = Some(1);
+        let errors = vec![ErrorInfo {
+            row: 1,
+            position: 0,
+            fragment_name: String::new(),
+            message: "unknown token".into(),
+        }];
+        assert!(dispatch_run_event(
+            &mut state,
+            1,
+            RunEvent::CompileErrors(errors.clone(), "second".into()),
+        ));
+        assert_eq!(state.projects[1].diagnostics, errors);
+        assert_eq!(
+            state.projects[1].diagnostics_source.as_deref(),
+            Some("second")
+        );
+        assert!(state.projects[0].diagnostics.is_empty());
+        assert_eq!(state.projects[0].diagnostics_source, None);
+    }
+
+    /// The problems panel's view: rows carry their source context, the
+    /// filter narrows them without touching the count, and an edit after
+    /// the check marks them stale instead of showing misleading rows.
+    #[gpui_kit::test]
+    fn problems_view_filters_rows_and_flags_stale_source(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                default_backend(),
+                window,
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                state.push_text("one".into(), None, "alpha\nbeta".into(), cx);
+                let project = state.active_mut().unwrap();
+                project.diagnostics = vec![
+                    ErrorInfo {
+                        row: 2,
+                        position: 0,
+                        fragment_name: String::new(),
+                        message: "unknown token at: '#'".into(),
+                    },
+                    ErrorInfo {
+                        row: 1,
+                        position: 2,
+                        fragment_name: String::new(),
+                        message: "missing semicolon".into(),
+                    },
+                ];
+                project.diagnostics_source = Some("alpha\nbeta".into());
+            });
+        });
+        // Fresh and unfiltered: both rows, in order, each with the source
+        // line its position points at.
+        let (rows, total, stale) = shell.read_with(cx, |shell, cx| shell.problems_view(cx));
+        assert_eq!(total, 2);
+        assert!(!stale);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].row, rows[0].col), (2, 0));
+        assert_eq!(rows[0].context, "beta");
+        assert_eq!(rows[1].context, "alpha");
+        // The filter narrows the rows but not the count behind the badge.
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.problems_filter.update(cx, |input, cx| {
+                    input.set_value("semicolon".to_string(), window, cx);
+                });
+            });
+        });
+        let (rows, total, stale) = shell.read_with(cx, |shell, cx| shell.problems_view(cx));
+        assert_eq!(total, 2);
+        assert!(!stale);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "missing semicolon");
+        // An edit after the check: the rows describe a buffer that no
+        // longer exists, so the panel reports staleness instead.
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                let editor = state.active().unwrap().editor.clone().unwrap();
+                editor.update(cx, |editor, cx| editor.insert_char('x', cx));
+            });
+        });
+        let (rows, total, stale) = shell.read_with(cx, |shell, cx| shell.problems_view(cx));
+        assert_eq!(total, 2);
+        assert!(stale);
+        assert!(rows.is_empty());
+    }
+
+    /// The problems panel's click-to-jump: the caret lands on the
+    /// diagnostic's position in the active project's editor.
+    #[gpui_kit::test]
+    fn jump_to_problem_places_the_caret(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind(cx);
+            crate::actions::set_menus(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            ShellView::new(
+                Vec::new(),
+                Default::default(),
+                default_backend(),
+                window,
+                cx,
+            )
+        });
+        shell.update(cx, |shell, cx| {
+            shell.state.update(cx, |state, cx| {
+                state.push_text("one".into(), None, "alpha\nbeta".into(), cx);
+                let project = state.active_mut().unwrap();
+                project.diagnostics.push(ErrorInfo {
+                    row: 2,
+                    position: 1,
+                    fragment_name: String::new(),
+                    message: "unknown token".into(),
+                });
+                project.diagnostics_source = Some("alpha\nbeta".into());
+            });
+        });
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.jump_to_problem(2, 1, window, cx);
+            });
+        });
+        let caret = shell.read_with(cx, |shell, cx| {
+            shell
+                .state
+                .read(cx)
+                .active()
+                .and_then(|project| project.editor.clone())
+                .map(|editor| editor.read(cx).caret())
+        });
+        assert_eq!(caret, Some((1, 1)));
     }
 }

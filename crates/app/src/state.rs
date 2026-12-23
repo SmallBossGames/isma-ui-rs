@@ -1,6 +1,6 @@
 //! Shared application state: open projects, simulation parameters, the
-//! error list and task tracking. One owner for the shell's views; commands
-//! mutate it through [`AppState`].
+//! per-project problems and task tracking. One owner for the shell's views;
+//! commands mutate it through [`AppState`].
 
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
@@ -26,6 +26,14 @@ pub struct Project {
     /// Live statechart canvas; the saved model in [`ProjectBody`] mirrors it
     /// on save.
     pub canvas: Option<Entity<BlueprintCanvasView>>,
+    /// Compiler diagnostics of this project's last Verify or Run, scoped to
+    /// the project so they never surface on another tab.
+    pub diagnostics: Vec<ErrorInfo>,
+    /// The source text the diagnostics were computed from. The problems
+    /// panel shows them only while the project's current source still
+    /// matches: after an edit the recorded rows no longer describe the
+    /// buffer, so the panel reports staleness instead of misleading rows.
+    pub diagnostics_source: Option<String>,
 }
 
 pub enum ProjectBody {
@@ -42,6 +50,8 @@ impl Project {
             body: ProjectBody::Text(text),
             editor: None,
             canvas: None,
+            diagnostics: Vec::new(),
+            diagnostics_source: None,
         }
     }
 
@@ -58,6 +68,8 @@ impl Project {
             body: ProjectBody::Blueprint(model),
             editor: None,
             canvas: None,
+            diagnostics: Vec::new(),
+            diagnostics_source: None,
         }
     }
 }
@@ -109,7 +121,6 @@ pub struct AppState {
     pub parameters: SimulationParameters,
     /// Integration method names from the runner's `--list-methods`.
     pub methods: Vec<String>,
-    pub errors: Vec<ErrorInfo>,
     pub tasks: Vec<Task>,
     /// Controlled open state of the tasks popover (the status bar can open
     /// it from the failure indicator).
